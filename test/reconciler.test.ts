@@ -112,6 +112,62 @@ describe("reconcile", () => {
     expect(live[0]!.date_value).toBe("2026-06-01");
   });
 
+  it("refreshes events (new ETag) when the link format changes", () => {
+    reconcile(store, [file("Tasks/a.md", "2026-05-01")], { vaultName: "V", calendarId: CAL }, logger);
+    const before = store.getAllLiveEvents(CAL)[0]!;
+    const r = reconcile(
+      store,
+      [file("Tasks/a.md", "2026-05-01")],
+      { vaultName: "V", calendarId: CAL, urlFormat: "compact" },
+      logger,
+    );
+    expect(r.actions.map((a) => a.type)).toEqual(["update"]);
+    const after = store.getAllLiveEvents(CAL)[0]!;
+    expect(after.uid).toBe(before.uid);
+    expect(after.etag).not.toBe(before.etag);
+    // …and settles: nothing to do on the next scan.
+    expect(
+      reconcile(store, [file("Tasks/a.md", "2026-05-01")], { vaultName: "V", calendarId: CAL, urlFormat: "compact" }, logger)
+        .actions,
+    ).toHaveLength(0);
+  });
+
+  describe("undated notes", () => {
+    const opts = { vaultName: "V", calendarId: CAL };
+    const undated = (p: string, id?: string): ScannedFile => ({ ...file(p, "x", null, id), dateValue: null });
+
+    it("inserts an undated note and keeps it when its date is cleared", () => {
+      reconcile(store, [undated("Tasks/a.md")], opts, logger);
+      expect(store.getAllLiveEvents(CAL)[0]!.date_value).toBeNull();
+      const uid = store.getAllLiveEvents(CAL)[0]!.uid;
+      reconcile(store, [file("Tasks/a.md", "2026-05-01")], opts, logger);
+      reconcile(store, [undated("Tasks/a.md")], opts, logger);
+      const live = store.getAllLiveEvents(CAL);
+      expect(live.map((e) => e.uid)).toEqual([uid]);
+      expect(live[0]!.date_value).toBeNull();
+    });
+
+    it("does not revive a tombstoned note while it is still undated", () => {
+      reconcile(store, [file("Tasks/a.md", "2026-05-01")], opts, logger);
+      const uid = store.getAllLiveEvents(CAL)[0]!.uid;
+      store.tombstone(uid);
+      reconcile(store, [undated("Tasks/a.md")], opts, logger);
+      expect(store.getAllLiveEvents(CAL)).toHaveLength(0);
+      reconcile(store, [file("Tasks/a.md", "2026-06-01")], opts, logger);
+      expect(store.getAllLiveEvents(CAL).map((e) => e.uid)).toEqual([uid]);
+    });
+
+    it("tracks an undated rename by inode but never pairs undated notes by date", () => {
+      reconcile(store, [undated("Tasks/a.md", "1:1")], opts, logger);
+      const uid = store.getAllLiveEvents(CAL)[0]!.uid;
+      reconcile(store, [undated("Tasks/b.md", "1:1")], opts, logger);
+      expect(store.getAllLiveEvents(CAL).map((e) => e.uid)).toEqual([uid]);
+      // different inode, different name: not guessed to be a rename
+      reconcile(store, [undated("Tasks/c.md", "1:9")], opts, logger);
+      expect(store.getAllLiveEvents(CAL).map((e) => e.uid)).not.toContain(uid);
+    });
+  });
+
   describe("rename tracking", () => {
     const opts = { vaultName: "V", calendarId: CAL };
 

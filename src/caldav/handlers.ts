@@ -9,7 +9,7 @@ import {
   parseDavXml,
   type PropResponse,
 } from "./xml.js";
-import { bodyEtag, renderEvent, renderTodo } from "./ics.js";
+import { renderEvent, renderTodo, todoEtag } from "./ics.js";
 import { resolveStatusIcon } from "../status.js";
 import type { EventRow } from "../db.js";
 
@@ -21,16 +21,27 @@ function iconFor(ev: EventRow, cal: ResolvedCalendar): string | undefined {
   return resolveStatusIcon(ev.status_value, cal.status_icons);
 }
 
+/**
+ * Whether a note appears in this collection. Reminders (VTODO) lists every
+ * note; Calendar (VEVENT) only the dated ones, since an event needs a date.
+ */
+export function isServed(ev: EventRow, cal: ResolvedCalendar): boolean {
+  return cal.kind === "todo" || ev.date_value !== null;
+}
+
 /** Body and ETag for one note as served by this collection (VEVENT or VTODO). */
 export function resourceFor(
   ev: EventRow,
   cal: ResolvedCalendar,
 ): { etag: string; body: string } {
   if (cal.kind === "todo" && cal.reminders) {
-    const body = renderTodo(ev, cal.vault_name, cal.reminders);
-    return { etag: bodyEtag(body), body };
+    const body = renderTodo(ev, cal.vault_name, cal.reminders, cal.url_format);
+    return { etag: todoEtag(body), body };
   }
-  return { etag: ev.etag, body: renderEvent(ev, cal.vault_name, iconFor(ev, cal)) };
+  return {
+    etag: ev.etag,
+    body: renderEvent(ev, cal.vault_name, iconFor(ev, cal), cal.url_format),
+  };
 }
 
 export interface HandlerContext {
@@ -353,6 +364,7 @@ export async function handlePropfind(
       });
       if (depth !== "0") {
         for (const ev of ctx.store.getAllLiveEvents(sourceId(cal))) {
+          if (!isServed(ev, cal)) continue;
           const res = resourceFor(ev, cal);
           responses.push({
             href: eventPath(ctx, cal.id, ev.uid),
@@ -365,7 +377,7 @@ export async function handlePropfind(
     case "event": {
       const ev = ctx.store.getEventByUid(route.uid);
       const cal = ctx.calendarsById.get(route.calendarId)!;
-      if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal)) {
+      if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal) || !isServed(ev, cal)) {
         reply.code(404).send();
         return;
       }
@@ -435,7 +447,7 @@ export async function handleReport(
       if (hrefCalId !== cal.id) continue;
       const uid = decodeURIComponent(m[2]!);
       const ev = ctx.store.getEventByUid(uid);
-      if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal)) continue;
+      if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal) || !isServed(ev, cal)) continue;
       const res = resourceFor(ev, cal);
       responses.push({
         href,
@@ -444,6 +456,7 @@ export async function handleReport(
     }
   } else {
     for (const ev of ctx.store.getAllLiveEvents(sourceId(cal))) {
+      if (!isServed(ev, cal)) continue;
       const res = resourceFor(ev, cal);
       responses.push({
         href: eventPath(ctx, cal.id, ev.uid),
@@ -471,7 +484,7 @@ export async function handleGet(
   }
   const ev = ctx.store.getEventByUid(route.uid);
   const cal = ctx.calendarsById.get(route.calendarId)!;
-  if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal)) {
+  if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal) || !isServed(ev, cal)) {
     reply.code(404).send();
     return;
   }

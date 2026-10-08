@@ -112,6 +112,20 @@ describe("scanVault", () => {
   });
 });
 
+describe("scanVault includeUndated", () => {
+  it("skips notes with no date by default and returns them with includeUndated", async () => {
+    const root = mkdtempSync(join(tmpdir(), "caldav-vault-"));
+    writeFileSync(join(root, "dated.md"), `---\ndue: 2026-06-01\n---\n`);
+    writeFileSync(join(root, "blank.md"), `---\ndue:\n---\n`);
+    writeFileSync(join(root, "bare.md"), `no frontmatter\n`);
+    const base = { vaultRoot: root, scanRoot: root, property: "due", logger };
+    expect((await scanVault(base)).map((f) => f.vaultPath)).toEqual(["dated.md"]);
+    const all = await scanVault({ ...base, includeUndated: true });
+    expect(all.map((f) => f.vaultPath).sort()).toEqual(["bare.md", "blank.md", "dated.md"]);
+    expect(all.find((f) => f.vaultPath === "blank.md")!.dateValue).toBeNull();
+  });
+});
+
 describe("scanVault file identity", () => {
   it("reports the same fileId before and after an in-place rename", async () => {
     const root = mkdtempSync(join(tmpdir(), "caldav-vault-"));

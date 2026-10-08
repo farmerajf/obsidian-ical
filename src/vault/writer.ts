@@ -65,6 +65,65 @@ export class VaultWriter {
   }
 
   /**
+   * Append text to the end of a note's body, as a new paragraph. Raw append, so
+   * the frontmatter is left exactly as it is. A no-op (returns false) if the
+   * note already ends with that text, so a repeated PUT can't duplicate it.
+   */
+  async appendToBody(vaultRoot: string, vaultPath: string, text: string): Promise<boolean> {
+    const add = text.trim();
+    if (!add) return false;
+    const absPath = join(vaultRoot, vaultPath);
+    const original = await readFile(absPath, "utf8");
+    if (original.trimEnd().endsWith(add)) return false;
+    const sep = original.endsWith("\n\n") ? "" : original.endsWith("\n") ? "\n" : "\n\n";
+    await writeFile(absPath, `${original}${sep}${add}\n`, "utf8");
+    const st = await stat(absPath);
+    this.opts.store.recordPendingWrite(absPath, st.mtimeMs);
+    this.opts.logger.info({ vaultPath }, "appended reminder notes to note body");
+    return true;
+  }
+
+  /**
+   * Create a new note from a reminder added in a client. The frontmatter is
+   * written in the order given; values are plain unless they need quoting, and
+   * dates are left unquoted so Obsidian reads them as date properties. Never
+   * overwrites: a taken name gets " (2)", " (3)", ….
+   */
+  async createNote(opts: {
+    vaultRoot: string;
+    folderAbs: string;
+    title: string;
+    frontmatter: Record<string, string>;
+    body: string;
+  }): Promise<{ vaultPath: string; fileId: string }> {
+    const base = sanitizeFilename(opts.title) || "Untitled";
+    const yaml = (v: string): string =>
+      v === ""
+        ? ""
+        : /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2})?$/.test(v) || /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(v)
+          ? ` ${v}`
+          : ` ${JSON.stringify(v)}`;
+    const fm = Object.entries(opts.frontmatter).map(([k, v]) => `${k}:${yaml(v)}`);
+    const text = ["---", ...fm, "---", ""].join("\n") + (opts.body.trim() ? `\n${opts.body.trim()}\n` : "");
+
+    for (let n = 1; ; n++) {
+      const name = n === 1 ? base : `${base} (${n})`;
+      const absPath = join(opts.folderAbs, `${name}.md`);
+      try {
+        await writeFile(absPath, text, { encoding: "utf8", flag: "wx" });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+        throw err;
+      }
+      const st = await stat(absPath);
+      this.opts.store.recordPendingWrite(absPath, st.mtimeMs);
+      const vaultPath = toPosix(relative(opts.vaultRoot, absPath));
+      this.opts.logger.info({ vaultPath }, "created note from reminder");
+      return { vaultPath, fileId: `${st.dev}:${st.ino}` };
+    }
+  }
+
+  /**
    * Rename file to match a new title (basename without extension). Returns the
    * new vault-relative path, or null if no rename was needed.
    *

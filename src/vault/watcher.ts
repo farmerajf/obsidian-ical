@@ -4,6 +4,7 @@ import type { Store } from "../db.js";
 import type { Logger } from "../logger.js";
 import { scanVault } from "./scanner.js";
 import { reconcile } from "../sync/reconciler.js";
+import type { UrlFormat } from "../caldav/ics.js";
 
 export interface WatcherOptions {
   vaultRoot: string;
@@ -11,8 +12,11 @@ export interface WatcherOptions {
   property: string;
   /** Optional frontmatter key to also read for the SUMMARY status icon. */
   statusProperty?: string;
+  /** Also track notes with no date (needed to serve them to Reminders). */
+  includeUndated?: boolean;
   /** Optional status-value → icon map; passed through to reconcile. */
   statusIcons?: Record<string, string>;
+  urlFormat?: UrlFormat;
   calendarId: string;
   vaultName: string;
   store: Store;
@@ -91,6 +95,7 @@ export class VaultWatcher {
       scanRoot: this.opts.scanRoot,
       property: this.opts.property,
       statusProperty: this.opts.statusProperty,
+      includeUndated: this.opts.includeUndated,
       logger: this.opts.logger,
     });
     const result = reconcile(
@@ -100,6 +105,7 @@ export class VaultWatcher {
         vaultName: this.opts.vaultName,
         calendarId: this.opts.calendarId,
         statusIcons: this.opts.statusIcons,
+        urlFormat: this.opts.urlFormat,
       },
       this.opts.logger,
     );

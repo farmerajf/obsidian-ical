@@ -6,7 +6,8 @@ export interface EventRow {
   uid: string;
   calendar_id: string;
   vault_path: string;
-  date_value: string;
+  /** NULL for a note with no date: served to Reminders only, never to Calendar. */
+  date_value: string | null;
   /** Optional raw status value pulled from the configured status_property. */
   status_value: string | null;
   /**
@@ -16,6 +17,11 @@ export interface EventRow {
   duration_min?: number | null;
   /** "dev:ino" of the backing file, used to detect renames made outside us. */
   file_id?: string | null;
+  /**
+   * The UID a client chose when it created this item, to be served back
+   * verbatim (clients match items by UID). NULL = ours: `<uid>@obsidian-caldav`.
+   */
+  ics_uid?: string | null;
   etag: string;
   tombstoned: 0 | 1;
   updated_at: number;
@@ -26,7 +32,7 @@ export interface PendingWrite {
   expected_mtime_ms: number;
 }
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 8;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -37,10 +43,11 @@ CREATE TABLE IF NOT EXISTS events (
   uid          TEXT PRIMARY KEY,
   calendar_id  TEXT NOT NULL DEFAULT 'tasks',
   vault_path   TEXT NOT NULL,
-  date_value   TEXT NOT NULL,
+  date_value   TEXT,
   status_value TEXT,
   duration_min INTEGER,
   file_id      TEXT,
+  ics_uid      TEXT,
   etag         TEXT NOT NULL,
   tombstoned   INTEGER NOT NULL DEFAULT 0,
   updated_at   INTEGER NOT NULL
@@ -119,6 +126,8 @@ export class Store {
     if (current < 4) this.upgradeToV4();
     if (current < 5) this.upgradeToV5();
     if (current < 6) this.upgradeToV6();
+    if (current < 7) this.upgradeToV7();
+    if (current < 8) this.upgradeToV8();
 
     // Make sure schema_version reflects the final version (covers the case
     // where we just created it during upgradeToV1).
@@ -239,6 +248,53 @@ export class Store {
     }
   }
 
+  /**
+   * v6 → v7: date_value becomes nullable, so notes with no date can be served
+   * to Reminders. SQLite can't drop NOT NULL in place; rebuild the table.
+   */
+  private upgradeToV7(): void {
+    const tx = this.db.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE events_new (
+          uid          TEXT PRIMARY KEY,
+          calendar_id  TEXT NOT NULL DEFAULT 'tasks',
+          vault_path   TEXT NOT NULL,
+          date_value   TEXT,
+          status_value TEXT,
+          duration_min INTEGER,
+          file_id      TEXT,
+          etag         TEXT NOT NULL,
+          tombstoned   INTEGER NOT NULL DEFAULT 0,
+          updated_at   INTEGER NOT NULL
+        );
+        INSERT INTO events_new (uid, calendar_id, vault_path, date_value, status_value, duration_min, file_id, etag, tombstoned, updated_at)
+          SELECT uid, calendar_id, vault_path, date_value, status_value, duration_min, file_id, etag, tombstoned, updated_at FROM events;
+        DROP TABLE events;
+        ALTER TABLE events_new RENAME TO events;
+        CREATE INDEX IF NOT EXISTS events_calendar_idx ON events(calendar_id, tombstoned);
+        CREATE UNIQUE INDEX IF NOT EXISTS events_calendar_path_idx ON events(calendar_id, vault_path);
+      `);
+    });
+    tx();
+  }
+
+  /**
+   * v7 → v8: ics_uid column. Items created from a client (Reminders) must keep
+   * the UID that client chose. Earlier ones are recognisable by their UID: ours
+   * are lowercase UUIDs, Apple's are uppercase.
+   */
+  private upgradeToV8(): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(events)`)
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "ics_uid")) {
+      this.db.exec(`ALTER TABLE events ADD COLUMN ics_uid TEXT`);
+    }
+    this.db.exec(
+      `UPDATE events SET ics_uid = uid WHERE ics_uid IS NULL AND uid = upper(uid) AND uid != lower(uid)`,
+    );
+  }
+
   /** Ensure a ctag row exists for each known calendar id. Idempotent. */
   ensureCalendars(calendarIds: string[]): void {
     const stmt = this.db.prepare(
@@ -290,8 +346,8 @@ export class Store {
   upsertEvent(row: Omit<EventRow, "tombstoned" | "updated_at">): void {
     this.db
       .prepare(
-        `INSERT INTO events (uid, calendar_id, vault_path, date_value, status_value, duration_min, file_id, etag, tombstoned, updated_at)
-         VALUES (@uid, @calendar_id, @vault_path, @date_value, @status_value, @duration_min, @file_id, @etag, 0, @updated_at)
+        `INSERT INTO events (uid, calendar_id, vault_path, date_value, status_value, duration_min, file_id, ics_uid, etag, tombstoned, updated_at)
+         VALUES (@uid, @calendar_id, @vault_path, @date_value, @status_value, @duration_min, @file_id, @ics_uid, @etag, 0, @updated_at)
          ON CONFLICT(uid) DO UPDATE SET
            calendar_id  = excluded.calendar_id,
            vault_path   = excluded.vault_path,
@@ -299,11 +355,12 @@ export class Store {
            status_value = excluded.status_value,
            duration_min = excluded.duration_min,
            file_id      = COALESCE(excluded.file_id, events.file_id),
+           ics_uid      = COALESCE(excluded.ics_uid, events.ics_uid),
            etag         = excluded.etag,
            tombstoned   = 0,
            updated_at   = excluded.updated_at`,
       )
-      .run({ ...row, duration_min: row.duration_min ?? null, file_id: row.file_id ?? null, updated_at: Date.now() });
+      .run({ ...row, duration_min: row.duration_min ?? null, file_id: row.file_id ?? null, ics_uid: row.ics_uid ?? null, updated_at: Date.now() });
   }
 
   setFileId(uid: string, fileId: string): void {

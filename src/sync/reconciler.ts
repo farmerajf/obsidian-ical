@@ -1,7 +1,7 @@
 import { v7 as uuidv7 } from "uuid";
 import type { Store, EventRow } from "../db.js";
 import type { ScannedFile } from "../vault/scanner.js";
-import { bodyEtag, renderEvent } from "../caldav/ics.js";
+import { bodyEtag, renderEvent, type UrlFormat } from "../caldav/ics.js";
 import type { Logger } from "../logger.js";
 import { resolveStatusIcon } from "../status.js";
 
@@ -21,6 +21,8 @@ export interface ReconcileOptions {
   calendarId: string;
   /** Optional status-value → icon map for this calendar. */
   statusIcons?: Record<string, string>;
+  /** Link format for rendered events; affects their ETags. */
+  urlFormat?: UrlFormat;
 }
 
 /**
@@ -58,6 +60,7 @@ export function reconcile(
         opts.vaultName,
         icon,
         prev.duration_min,
+        opts.urlFormat,
       );
       if (prev.etag !== newEtag || prev.status_value !== file.statusValue) {
         const next: EventRow = {
@@ -91,6 +94,10 @@ export function reconcile(
       // then got a date again). Revive it under the same UID — a fresh UID
       // would violate UNIQUE(calendar_id, vault_path).
       const tombstoned = store.getEventByPath(opts.calendarId, file.vaultPath);
+      // …but a note that was deleted/cleared by a client and still has no date
+      // stays hidden until it gets one — otherwise "delete" would just bring
+      // an undated reminder straight back.
+      if (tombstoned && file.dateValue === null) continue;
       const uid = tombstoned ? tombstoned.uid : uuidv7();
       const etag = computeEtag(
         uid,
@@ -98,6 +105,8 @@ export function reconcile(
         file.dateValue,
         opts.vaultName,
         icon,
+        undefined,
+        opts.urlFormat,
       );
       const row: EventRow = {
         uid,
@@ -152,6 +161,7 @@ export function reconcile(
           opts.vaultName,
           icon,
           del.duration_min,
+          opts.urlFormat,
         ),
         updated_at: Date.now(),
       },
@@ -177,6 +187,11 @@ export function reconcile(
 
   const remainingDeletes: EventRow[] = [];
   for (const del of pendingDeletes) {
+    // An undated note has nothing to pair on; only inode / basename can match it.
+    if (del.date_value === null) {
+      remainingDeletes.push(del);
+      continue;
+    }
     const sameDelete = pendingDeletes.filter((d) => d.date_value === del.date_value);
     const candidates = actions
       .map((a, i) => ({ a, i }))
@@ -276,11 +291,16 @@ function basename(p: string): string {
 export function computeEtag(
   uid: string,
   vaultPath: string,
-  dateValue: string,
+  dateValue: string | null,
   vaultName: string,
   statusIcon?: string,
   durationMin?: number | null,
+  urlFormat?: UrlFormat,
 ): string {
+  // An undated note is never rendered as an event; hash what identifies it.
+  if (dateValue === null) {
+    return bodyEtag(`undated\n${uid}\n${vaultPath}\n${statusIcon ?? ""}`);
+  }
   // Render the event and hash the canonical body. Any field change → new ETag.
   const ics = renderEvent({
     uid,
@@ -292,6 +312,6 @@ export function computeEtag(
     etag: "",
     tombstoned: 0,
     updated_at: 0,
-  }, vaultName, statusIcon);
+  }, vaultName, statusIcon, urlFormat);
   return bodyEtag(ics);
 }

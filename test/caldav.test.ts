@@ -1017,12 +1017,13 @@ describe("CalDAV server (status icons)", () => {
   });
 });
 
-async function setupWithReminders(): Promise<Harness> {
+async function setupWithReminders(extra: Partial<ResolvedCalendar> = {}): Promise<Harness> {
   const vault = mkdtempSync(join(tmpdir(), "caldav-e2e-rem-"));
   const stateDir = mkdtempSync(join(tmpdir(), "caldav-e2e-rem-state-"));
   writeFileSync(join(vault, "open.md"), `---\ndue: 2026-05-15T09:00:00\nStatus: Not started\n---\n`);
   writeFileSync(join(vault, "wip.md"), `---\ndue: 2026-05-16\nStatus: In progress\n---\n`);
   writeFileSync(join(vault, "done.md"), `---\ndue: 2026-05-17\nStatus: Complete\n---\n`);
+  writeFileSync(join(vault, "later.md"), `---\nStatus: Not started\ndue:\n---\n`);
 
   const calendars: ResolvedCalendar[] = [
     {
@@ -1038,9 +1039,16 @@ async function setupWithReminders(): Promise<Harness> {
         needs_action: "Not started",
         in_process: "In progress",
         completed: "Complete",
+        create_frontmatter: {
+          Created: "{{today}}",
+          Status: "{{status}}",
+          Summary: "{{status}}. {{title}}.",
+          due: "{{date}}",
+        },
       },
       resolvedVaultPath: vault,
       resolvedFolderAbs: vault,
+      ...extra,
     },
   ];
 
@@ -1052,12 +1060,18 @@ async function setupWithReminders(): Promise<Harness> {
     scanRoot: vault,
     property: "due",
     statusProperty: "Status",
+    includeUndated: true,
     logger,
   });
   reconcile(
     store,
     scanned,
-    { vaultName: "Rem", calendarId: "tasks", statusIcons: calendars[0]!.status_icons },
+    {
+      vaultName: "Rem",
+      calendarId: "tasks",
+      statusIcons: calendars[0]!.status_icons,
+      urlFormat: calendars[0]!.url_format,
+    },
     logger,
   );
   const app = await buildServer({
@@ -1163,7 +1177,13 @@ describe("CalDAV server (Reminders / VTODO)", () => {
 
   it("ticking a reminder writes the completed status back to the note", async () => {
     const uid = uidOf("open.md");
-    const res = await put(uid, ["SUMMARY:open", "DUE:20260515T090000", "STATUS:COMPLETED"]);
+    // A real client echoes our link in Notes, so its copy is current and no refetch is needed.
+    const res = await put(uid, [
+      "SUMMARY:open",
+      "DUE:20260515T090000",
+      "STATUS:COMPLETED",
+      "DESCRIPTION:obsidian://open?vault=Rem&file=open.md",
+    ]);
     expect(res.statusCode).toBe(204);
     expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).toMatch(/Status:\s*Complete/);
     const row = h.store.getEventByUid(uid)!;
@@ -1235,6 +1255,239 @@ describe("CalDAV server (Reminders / VTODO)", () => {
     expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).not.toMatch(/due:/);
   });
 
+  describe("text typed into a reminder's Notes", () => {
+    const linkFor = (p: string) =>
+      `obsidian://open?vault=Rem&file=${encodeURIComponent(p)}`;
+    const getEtag = async (uid: string) =>
+      (await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } })).headers["etag"];
+
+    it("is appended to the end of the note body, and the client is told to refetch", async () => {
+      const uid = uidOf("open.md");
+      const res = await put(uid, [
+        "SUMMARY:open",
+        "DUE:20260515T090000",
+        "STATUS:NEEDS-ACTION",
+        `DESCRIPTION:${linkFor("open.md").replace(/,/g, "\\,")}\\nBuy a gift\\, wrap it`,
+      ]);
+      expect(res.statusCode).toBe(204);
+      const text = readFileSync(join(h.vaults[0]!, "open.md"), "utf8");
+      expect(text).toMatch(/---\n\nBuy a gift, wrap it\n$/);
+      expect(text).not.toContain("obsidian://");
+      // The PUT's ETag must not match what we now serve, so the client refetches.
+      expect(res.headers["etag"]).not.toBe(await getEtag(uid));
+      // The reminder is served with only the link.
+      const body = (await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } })).body;
+      expect(body).toContain(`DESCRIPTION:${linkFor("open.md")}`);
+      expect(body).not.toContain("Buy a gift");
+    });
+
+    it("is not appended twice if the same PUT arrives again", async () => {
+      const uid = uidOf("open.md");
+      const lines = ["SUMMARY:open", "DUE:20260515T090000", "STATUS:NEEDS-ACTION", "DESCRIPTION:Call the bank"];
+      await put(uid, lines);
+      await put(uid, lines);
+      const text = readFileSync(join(h.vaults[0]!, "open.md"), "utf8");
+      expect(text.match(/Call the bank/g)).toHaveLength(1);
+    });
+
+    it("is appended after existing body text", async () => {
+      writeFileSync(join(h.vaults[0]!, "wip.md"), `---\ndue: 2026-05-16\nStatus: In progress\n---\n\nExisting detail.\n`);
+      const uid = uidOf("wip.md");
+      await put(uid, ["SUMMARY:wip", "DUE;VALUE=DATE:20260516", "STATUS:IN-PROCESS", "DESCRIPTION:More"]);
+      expect(readFileSync(join(h.vaults[0]!, "wip.md"), "utf8")).toMatch(/Existing detail\.\n\nMore\n$/);
+    });
+
+    it("leaves the note alone, with the real ETag, when Notes hold only our link", async () => {
+      const uid = uidOf("open.md");
+      const before = readFileSync(join(h.vaults[0]!, "open.md"), "utf8");
+      const res = await put(uid, [
+        "SUMMARY:open",
+        "DUE:20260515T090000",
+        "STATUS:NEEDS-ACTION",
+        `DESCRIPTION:${linkFor("open.md")}`,
+      ]);
+      expect(res.statusCode).toBe(204);
+      expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).toBe(before);
+      expect(res.headers["etag"]).toBe(await getEtag(uid));
+    });
+
+    it("keeps a link to a different note that was pasted into Notes", async () => {
+      const uid = uidOf("open.md");
+      const other = "obsidian://open?vault=Rem&file=Notes%2FCar";
+      await put(uid, [
+        "SUMMARY:open",
+        "DUE:20260515T090000",
+        "STATUS:NEEDS-ACTION",
+        `DESCRIPTION:${linkFor("open.md")}\\n${other}`,
+      ]);
+      expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).toMatch(/\n\nobsidian:\/\/open\?vault=Rem&file=Notes%2FCar\n$/);
+    });
+
+    it("a new reminder always makes the creating client refetch, with or without Notes", async () => {
+      const withNotes = await put("44444444-4444-4444-4444-444444444444", [
+        "SUMMARY:Has notes",
+        "STATUS:NEEDS-ACTION",
+        "DESCRIPTION:Some detail",
+      ]);
+      expect(withNotes.statusCode).toBe(201);
+      expect(withNotes.headers["etag"]).not.toBe(await getEtag("44444444-4444-4444-4444-444444444444"));
+      const bare = await put("55555555-5555-5555-5555-555555555555", ["SUMMARY:No notes", "STATUS:NEEDS-ACTION"]);
+      expect(bare.statusCode).toBe(201);
+      // It has no link in its Notes yet; the server added one, so it must refetch.
+      expect(bare.headers["etag"]).not.toBe(await getEtag("55555555-5555-5555-5555-555555555555"));
+    });
+
+    it("an edit that leaves Notes without our link makes the client refetch it", async () => {
+      const uid = uidOf("open.md");
+      const res = await put(uid, ["SUMMARY:open", "DUE:20260515T090000", "STATUS:NEEDS-ACTION"]);
+      expect(res.statusCode).toBe(204);
+      expect(res.headers["etag"]).not.toBe(await getEtag(uid));
+    });
+  });
+
+  describe("notes with no date and reminders added in the app", () => {
+    const listHrefs = async (coll: string) => {
+      const res = await h.app.inject({
+        method: "PROPFIND",
+        url: `/calendars/${USER}/${coll}/`,
+        headers: { authorization: AUTH, depth: "1", "content-type": "application/xml" },
+        payload: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>`,
+      });
+      return res.body;
+    };
+    const rescan = async () => {
+      const scanned = await scanVault({
+        vaultRoot: h.vaults[0]!,
+        scanRoot: h.vaults[0]!,
+        property: "due",
+        statusProperty: "Status",
+        includeUndated: true,
+        logger,
+      });
+      reconcile(h.store, scanned, { vaultName: "Rem", calendarId: "tasks" }, logger);
+    };
+
+    it("serves an undated note to Reminders but not to Calendar", async () => {
+      const uid = uidOf("later.md");
+      expect(await listHrefs("tasks-reminders")).toContain(encodeURIComponent(uid));
+      expect(await listHrefs("tasks")).not.toContain(encodeURIComponent(uid));
+      const todo = await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } });
+      expect(todo.statusCode).toBe(200);
+      expect(todo.body).not.toContain("DUE");
+      expect(todo.body).toContain("STATUS:NEEDS-ACTION");
+      const ev = await h.app.inject({
+        method: "GET",
+        url: `/calendars/${USER}/tasks/${encodeURIComponent(uid)}.ics`,
+        headers: { authorization: AUTH },
+      });
+      expect(ev.statusCode).toBe(404);
+    });
+
+    it("creates a note when a new reminder is PUT", async () => {
+      const uid = "58D943DD-7E68-4607-ABD5-2D866C994D4D";
+      const res = await put(uid, [
+        "SUMMARY:Buy milk",
+        "DUE:20261010T090000",
+        "STATUS:NEEDS-ACTION",
+        "DESCRIPTION:Semi-skimmed\\, 2 litres",
+      ]);
+      expect(res.statusCode).toBe(201);
+      expect(res.headers["etag"]).toBeDefined();
+      const text = readFileSync(join(h.vaults[0]!, "Buy milk.md"), "utf8");
+      expect(text).toMatch(/^---\nCreated: \d{4}-\d{2}-\d{2}\nStatus: Not started\nSummary: Not started\. Buy milk\.\ndue: 2026-10-10T09:00:00\n---\n/);
+      expect(text).toContain("Semi-skimmed, 2 litres");
+      const row = h.store.getEventByUid(uid)!;
+      expect(row).toMatchObject({ calendar_id: "tasks", vault_path: "Buy milk.md", date_value: "2026-10-10T09:00:00" });
+      // …and it is now served back, so the phone keeps it.
+      const get = await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } });
+      expect(get.statusCode).toBe(200);
+      expect(get.body).toContain("SUMMARY:Buy milk");
+      // A rescan sees the same note (no duplicate).
+      await rescan();
+      expect(h.store.getAllLiveEvents("tasks").filter((e) => e.vault_path === "Buy milk.md")).toHaveLength(1);
+    });
+
+    it("serves a client-created reminder under exactly the UID the client chose", async () => {
+      const uid = "AC0E74F6-7CB1-40B7-B3CC-19239C1F88A8";
+      // As Apple sends it: the bare UID, no "@obsidian-caldav" suffix.
+      const created = await h.app.inject({
+        method: "PUT",
+        url: todoUrl(uid),
+        headers: { authorization: AUTH, "content-type": "text/calendar" },
+        payload: todoBody(uid, ["SUMMARY:Cut hair", "STATUS:NEEDS-ACTION"]).replace(`UID:${uid}@obsidian-caldav`, `UID:${uid}`),
+      });
+      expect(created.statusCode).toBe(201);
+      const body = (await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } })).body;
+      // No "@obsidian-caldav" suffix: the phone matches its copy by UID.
+      expect(body).toContain(`UID:${uid}\r\n`);
+      // Notes served back hold the link, so a refetch fills them in.
+      expect(body).toContain("DESCRIPTION:obsidian://open?vault=Rem&file=Cut%20hair.md");
+      // …and a later edit from the same client updates it in place.
+      const again = await h.app.inject({
+        method: "PUT",
+        url: todoUrl(uid),
+        headers: { authorization: AUTH, "content-type": "text/calendar" },
+        payload: todoBody(uid, ["SUMMARY:Cut hair", "DUE:20261020T100000", "STATUS:NEEDS-ACTION"]).replace(`UID:${uid}@obsidian-caldav`, `UID:${uid}`),
+      });
+      expect(again.statusCode).toBe(204);
+      expect(h.store.getEventByUid(uid)!.date_value).toBe("2026-10-20T10:00:00");
+    });
+
+    it("keeps our own UID format for notes that came from Obsidian", async () => {
+      const uid = uidOf("open.md");
+      const body = (await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } })).body;
+      expect(body).toContain(`UID:${uid}@obsidian-caldav`);
+    });
+
+    it("creates an undated note, blank date and all", async () => {
+      const uid = "11111111-2222-3333-4444-555555555555";
+      const res = await put(uid, ["SUMMARY:Think about it", "STATUS:NEEDS-ACTION"]);
+      expect(res.statusCode).toBe(201);
+      expect(readFileSync(join(h.vaults[0]!, "Think about it.md"), "utf8")).toMatch(/\ndue:\n---\n/);
+      expect(h.store.getEventByUid(uid)!.date_value).toBeNull();
+      expect((await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } })).statusCode).toBe(200);
+    });
+
+    it("never overwrites an existing note with the same title", async () => {
+      const res = await put("22222222-2222-2222-2222-222222222222", ["SUMMARY:open", "STATUS:NEEDS-ACTION"]);
+      expect(res.statusCode).toBe(201);
+      expect(h.store.getEventByUid("22222222-2222-2222-2222-222222222222")!.vault_path).toBe("open (2).md");
+      expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).toContain("2026-05-15T09:00:00");
+    });
+
+    it("still rejects an unknown UID in the event collection", async () => {
+      const uid = "33333333-3333-3333-3333-333333333333";
+      const res = await h.app.inject({
+        method: "PUT",
+        url: `/calendars/${USER}/tasks/${uid}.ics`,
+        headers: { authorization: AUTH, "content-type": "text/calendar" },
+        payload: todoBody(uid, ["SUMMARY:nope", "DUE:20261010T090000"]).replace(/VTODO/g, "VEVENT"),
+      });
+      expect(res.statusCode).toBe(404);
+    });
+
+    it("a deleted undated reminder stays hidden until it gets a date", async () => {
+      const uid = uidOf("later.md");
+      const del = await h.app.inject({ method: "DELETE", url: todoUrl(uid), headers: { authorization: AUTH } });
+      expect(del.statusCode).toBe(204);
+      await rescan();
+      expect(h.store.getAllLiveEvents("tasks").some((e) => e.vault_path === "later.md")).toBe(false);
+      // Give it a date in Obsidian → it comes back with the same UID.
+      writeFileSync(join(h.vaults[0]!, "later.md"), `---\nStatus: Not started\ndue: 2026-12-01\n---\n`);
+      await rescan();
+      const back = h.store.getAllLiveEvents("tasks").find((e) => e.vault_path === "later.md")!;
+      expect(back.uid).toBe(uid);
+      expect(back.date_value).toBe("2026-12-01");
+    });
+
+    it("an undated note that gets a date appears in Calendar", async () => {
+      const uid = uidOf("later.md");
+      writeFileSync(join(h.vaults[0]!, "later.md"), `---\nStatus: Not started\ndue: 2026-12-01\n---\n`);
+      await rescan();
+      expect(await listHrefs("tasks")).toContain(encodeURIComponent(uid));
+    });
+  });
+
   it("REPORT on the to-do collection returns VTODO calendar-data", async () => {
     const res = await h.app.inject({
       method: "REPORT",
@@ -1243,7 +1496,98 @@ describe("CalDAV server (Reminders / VTODO)", () => {
       payload: `<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter></c:calendar-query>`,
     });
     expect(res.statusCode).toBe(207);
-    expect(res.body.match(/BEGIN:VTODO/g)).toHaveLength(3);
+    expect(res.body.match(/BEGIN:VTODO/g)).toHaveLength(4);
     expect(res.body).not.toContain("BEGIN:VEVENT");
+  });
+});
+
+describe("CalDAV server (compact note links)", () => {
+  let h: Harness;
+  beforeEach(async () => {
+    h = await setupWithReminders({ url_format: "compact" });
+  });
+  afterEach(async () => {
+    await h.app.close();
+    h.store.db.close();
+  });
+
+  const uidOf = (path: string) =>
+    h.store.getAllLiveEvents("tasks").find((e) => e.vault_path === path)!.uid;
+  const get = async (coll: string, uid: string) =>
+    h.app.inject({
+      method: "GET",
+      url: `/calendars/${USER}/${coll}/${encodeURIComponent(uid)}.ics`,
+      headers: { authorization: AUTH },
+    });
+
+  it("uses o:// links in events and in reminders", async () => {
+    const uid = uidOf("open.md");
+    expect((await get("tasks", uid)).body).toContain("URL:o://open\r\n");
+    const todo = (await get("tasks-reminders", uid)).body;
+    expect(todo).toContain("DESCRIPTION:o://open\r\n");
+    expect(todo).toContain("URL;VALUE=URI:o://open\r\n");
+    expect(todo).not.toContain("obsidian://");
+  });
+
+  it("a Notes field holding the first compact encoding is our link too", async () => {
+    // "open.md" has no characters that changed, so make one that has.
+    writeFileSync(join(h.vaults[0]!, "re-sort.md"), `---\ndue: 2026-06-01\nStatus: Not started\n---\n`);
+    const scanned = await scanVault({
+      vaultRoot: h.vaults[0]!,
+      scanRoot: h.vaults[0]!,
+      property: "due",
+      statusProperty: "Status",
+      includeUndated: true,
+      logger,
+    });
+    reconcile(h.store, scanned, { vaultName: "Rem", calendarId: "tasks", urlFormat: "compact" }, logger);
+    const uid = uidOf("re-sort.md");
+    const res = await h.app.inject({
+      method: "PUT",
+      url: `/calendars/${USER}/tasks-reminders/${encodeURIComponent(uid)}.ics`,
+      headers: { authorization: AUTH, "content-type": "text/calendar" },
+      payload: [
+        "BEGIN:VCALENDAR",
+        "BEGIN:VTODO",
+        `UID:${uid}@obsidian-caldav`,
+        "SUMMARY:re-sort",
+        "DUE;VALUE=DATE:20260601",
+        "STATUS:NEEDS-ACTION",
+        "DESCRIPTION:o://re-sort", // what the first compact encoding produced
+        "END:VTODO",
+        "END:VCALENDAR",
+      ].join("\r\n"),
+    });
+    expect(res.statusCode).toBe(204);
+    expect(readFileSync(join(h.vaults[0]!, "re-sort.md"), "utf8")).not.toContain("o://");
+    // The served link now has the hyphen escaped, so the client must refetch.
+    const served = (await get("tasks-reminders", uid)).body;
+    expect(served).toContain("DESCRIPTION:o://re%2Dsort\r\n");
+    expect(res.headers["etag"]).not.toBe((await get("tasks-reminders", uid)).headers["etag"]);
+  });
+
+  it("a Notes field still holding the old obsidian:// link is our link, not user text", async () => {
+    const uid = uidOf("open.md");
+    const res = await h.app.inject({
+      method: "PUT",
+      url: `/calendars/${USER}/tasks-reminders/${encodeURIComponent(uid)}.ics`,
+      headers: { authorization: AUTH, "content-type": "text/calendar" },
+      payload: [
+        "BEGIN:VCALENDAR",
+        "BEGIN:VTODO",
+        `UID:${uid}@obsidian-caldav`,
+        "SUMMARY:open",
+        "DUE:20260515T090000",
+        "STATUS:NEEDS-ACTION",
+        "DESCRIPTION:obsidian://open?vault=Rem&file=open.md",
+        "END:VTODO",
+        "END:VCALENDAR",
+      ].join("\r\n"),
+    });
+    expect(res.statusCode).toBe(204);
+    expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).not.toContain("obsidian://");
+    // The client's copy has the old-format link, so it is told to refetch the new one.
+    const served = await get("tasks-reminders", uid);
+    expect(res.headers["etag"]).not.toBe(served.headers["etag"]);
   });
 });

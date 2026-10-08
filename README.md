@@ -65,6 +65,7 @@ precedence over each other in this order: env > inline > file.
 | `description` | no | Per-calendar description shown by some clients |
 | `status_property` | no | Frontmatter key whose value selects an icon to prepend to the event title |
 | `status_icons` | no | Map of status value → icon string (e.g. `{ "Complete": "◉" }`). Values can repeat |
+| `url_format` | no | How the link to each note looks: `default` (full `obsidian://open?vault=…&file=…`) or `compact` (`o://Notes/Domain-names`). See below |
 | `reminders` | no | Also serve the notes as an Apple Reminders list. `{}` enables it with defaults; see below. Requires `status_property` |
 
 If both `status_property` and `status_icons` are set, the server reads that
@@ -74,6 +75,33 @@ event's SUMMARY. The icon is separated from the filename by a hidden U+200B
 marker, so renaming the event in Apple Calendar never pushes the icon into
 the underlying `.md` filename — even after you change which icon a status
 maps to.
+
+### Note link format
+
+Each event and reminder carries a link to its note. `url_format` picks the
+shape:
+
+| `url_format` | `Notes/Domain names.md` becomes |
+|---|---|
+| `default` | `obsidian://open?vault=Personal&file=Notes%2FDomain%20names.md` |
+| `compact` | `o://Notes/Domain-names` |
+
+`compact` is for the Short Links app, which expands `o://<path>` to the note
+in your vault. The link has no vault name and no `.md`. Each path segment is
+encoded so the app reads it back unchanged (it turns `-` into a space, then
+percent-decodes):
+
+- a space becomes `-`, and a literal hyphen becomes `%2D`;
+- emoji and other non-ASCII text stay as written (`o://Projects/🚀-Launch-plan`),
+  except invisible or look-alike characters (non-ASCII whitespace, C1 controls,
+  bidi overrides), which are percent-encoded;
+- `A–Z a–z 0–9 . _ ~ ! $ & ' * + , ; = : @` stay; every other ASCII character,
+  including `% ? # / ( )`, is percent-encoded.
+
+The iCalendar `URL` property has to be a strict URI, so there the non-ASCII
+text is percent-encoded too; the Notes field keeps the readable form. Changing
+the format refreshes every existing event and reminder on the next start, and a
+Notes field still holding a link in an older format is recognised as ours.
 
 ### Apple Reminders
 
@@ -103,10 +131,33 @@ to-do its state, and are what get written back:
 | Rename it | the `.md` file is renamed |
 | Delete it | the date `property` is cleared (file kept) |
 
-Notes: the due date is the calendar's date property; a reminder with no due
-date can't exist (a note with no date isn't served). Creating a new reminder
-in the app is not supported (the server returns 404, same as events), and
-clearing a reminder's due date in the app is ignored.
+**Notes with no date** are served to Reminders too, as to-dos with no due date;
+they never appear in Calendar (an event needs a date). Deleting such a reminder
+hides it until the note gets a date.
+
+**Adding a reminder in the app creates a note** in the calendar's folder: the
+title becomes the filename (never overwriting; a clash becomes `Title (2)`),
+the due date goes in the date property, the status in `status_property`, and
+the Notes text becomes the note body. Text typed into an existing reminder's
+Notes later is appended to the end of its note body, and the reminder is
+refetched so its Notes show only the Obsidian link again. Use `create_frontmatter` to shape the
+frontmatter, in order, with `{{today}}`, `{{title}}`, `{{status}}` and
+`{{date}}` (the due date, or empty):
+
+```json
+"reminders": {
+  "create_frontmatter": {
+    "Created": "{{today}}",
+    "Task status": "{{status}}",
+    "Reminder": "{{date}}"
+  }
+}
+```
+
+`status_property` and the date property are appended if you leave them out.
+Afterwards the reminder's Notes show the Obsidian link, not the text you
+typed; that text is now in the note. Clearing a reminder's due date in the app
+is ignored. Reminders can't create new lists.
 
 Calendar `id`s must be unique across the whole config. Within a single vault,
 calendar folders must be disjoint (no duplicates, no prefix overlap). Two
@@ -193,7 +244,7 @@ Override with `state_dir` in your config if you want it elsewhere.
   in your vault are not updated. Use Obsidian's built-in rename inside Obsidian
   if link maintenance matters for that file.
 - **No recurring events** — one frontmatter date per file.
-- **VTODO only via `reminders`** — to-dos mirror the same dated notes; they can't be created from the app.
+- **VTODO only via `reminders`** — to-dos mirror the notes in the calendar's folder (dated or not) and new ones can be added from the app; there is no separate to-do storage.
 - **Single user** — no multi-tenant support (one user can have any number of calendars).
 - **Disjoint folders within a vault** — within one vault, calendars must watch non-overlapping subtrees. Across vaults, anything goes.
 - **Floating local time** — timed events are stored as wall-clock local time

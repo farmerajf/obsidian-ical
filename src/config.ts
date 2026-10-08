@@ -27,6 +27,13 @@ const CalendarSchema = z.object({
    * `status_icons`. Matching is case-insensitive after trim.
    */
   status_property: z.string().min(1).optional(),
+  /**
+   * Format of the link to each note. "default" is a full `obsidian://open`
+   * URL naming the vault. "compact" is `o://<path>`: the vault-relative path
+   * without `.md`, spaces as hyphens, for a link-shortening site that knows
+   * which vault to open.
+   */
+  url_format: z.enum(["default", "compact"]).default("default"),
   status_icons: z.record(z.string(), z.string().min(1)).optional(),
   /**
    * Also expose this calendar's notes as a to-do list (VTODO) for Apple
@@ -40,6 +47,13 @@ const CalendarSchema = z.object({
       needs_action: z.string().min(1).default("Not started"),
       in_process: z.string().min(1).default("In progress"),
       completed: z.string().min(1).default("Complete"),
+      /**
+       * Frontmatter for a note created from a reminder added in the app, in
+       * order. Values may use {{today}}, {{title}}, {{status}} and {{date}}
+       * (the due date, or empty). `status_property` and the calendar's date
+       * property are appended if not listed here.
+       */
+      create_frontmatter: z.record(z.string(), z.string()).default({}),
     })
     .optional(),
 });

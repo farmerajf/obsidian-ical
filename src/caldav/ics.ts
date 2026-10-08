@@ -17,7 +17,11 @@ export const SEP = "​";
 export interface ParsedEvent {
   /** VTODO STATUS (upper-case), if present. */
   status: string | null;
+  /** VTODO/VEVENT DESCRIPTION (Reminders' Notes field), unescaped. */
+  description: string | null;
   uid: string;
+  /** The UID exactly as sent, including any "@obsidian-caldav" suffix. */
+  rawUid: string;
   summary: string | null;
   /** ISO-ish: "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS" (local) */
   dateValue: string | null;
@@ -102,6 +106,27 @@ export function bodyEtag(body: string): string {
   return `"${(h >>> 0).toString(36)}"`;
 }
 
+/**
+ * Bump when the rendered to-do changes in a way clients should pick up. It is
+ * mixed into every to-do ETag, so raising it makes every device refetch once.
+ */
+const TODO_ETAG_VERSION = 2;
+
+/** ETag of a rendered to-do. */
+export function todoEtag(body: string): string {
+  return bodyEtag(`${body}\n#v${TODO_ETAG_VERSION}`);
+}
+
+/**
+ * An ETag that never matches the one we serve for this to-do. Returned from a
+ * PUT when the client's copy differs from ours (we added the Obsidian link, or
+ * moved its notes into the note): a client that is told its copy has the
+ * current ETag will never refetch it.
+ */
+export function staleTodoEtag(body: string): string {
+  return bodyEtag(`${body}\n#stale`);
+}
+
 export type TodoState = "needs-action" | "in-process" | "completed";
 type RemindersConfig = NonNullable<ResolvedCalendar["reminders"]>;
 
@@ -133,30 +158,35 @@ function utcStamp(ms: number): string {
 }
 
 /** Render a note as a VTODO for Apple Reminders. Deterministic, like renderEvent. */
-export function renderTodo(row: EventRow, vaultName: string, cfg: RemindersConfig): string {
+export function renderTodo(
+  row: EventRow,
+  vaultName: string,
+  cfg: RemindersConfig,
+  urlFormat: UrlFormat = "default",
+): string {
   const state = todoState(row.status_value, cfg);
-  const due = formatDtstart(row.date_value);
+  const due = row.date_value === null ? null : formatDtstart(row.date_value);
   const lines: string[] = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
     `PRODID:${PRODID}`,
     "CALSCALE:GREGORIAN",
     "BEGIN:VTODO",
-    `UID:${row.uid}@obsidian-caldav`,
+    `UID:${row.ics_uid ?? `${row.uid}@obsidian-caldav`}`,
     "DTSTAMP:19700101T000000Z",
     `SUMMARY:${escapeText(basenameNoExt(row.vault_path))}`,
-    due.allDay ? `DUE;VALUE=DATE:${due.value}` : `DUE:${due.value}`,
-    `STATUS:${state.toUpperCase()}`,
   ];
+  if (due) lines.push(due.allDay ? `DUE;VALUE=DATE:${due.value}` : `DUE:${due.value}`);
+  lines.push(`STATUS:${state.toUpperCase()}`);
   if (state === "completed") {
     lines.push("PERCENT-COMPLETE:100");
     lines.push(`COMPLETED:${utcStamp(row.updated_at)}`);
   }
   // Reminders shows no URL field for CalDAV lists, only Notes (DESCRIPTION),
   // so the deep link goes there too. URL is kept for other clients.
-  const link = obsidianUrl(vaultName, row.vault_path);
+  const link = noteUrl(vaultName, row.vault_path, urlFormat);
   lines.push(`DESCRIPTION:${escapeText(link)}`);
-  lines.push(`URL;VALUE=URI:${link}`);
+  lines.push(`URL;VALUE=URI:${noteUrl(vaultName, row.vault_path, urlFormat, true)}`);
   lines.push("END:VTODO");
   lines.push("END:VCALENDAR");
   return lines.join(CRLF) + CRLF;
@@ -172,6 +202,86 @@ export function stripSummaryPrefix(summary: string): string {
   const idx = summary.indexOf(SEP);
   if (idx < 0) return summary;
   return summary.slice(idx + SEP.length);
+}
+
+export type UrlFormat = "default" | "compact";
+
+const KEEP_ASCII = /^[A-Za-z0-9._~!$&'*+,;=:@]$/;
+// Non-ASCII that must still be encoded: whitespace, C1 controls, bidi overrides.
+const UNSAFE_NON_ASCII = /^[\p{White_Space}\u0080-\u009F\u202A-\u202E\u2066-\u2069]$/u;
+
+const percent = (ch: string): string =>
+  [...new TextEncoder().encode(ch)]
+    .map((b) => "%" + b.toString(16).toUpperCase().padStart(2, "0"))
+    .join("");
+
+/**
+ * Encode one name for a Short Links `o://` link so the app reads it back
+ * unchanged: it turns `-` into a space, then percent-decodes. So a space
+ * becomes `-` and a literal hyphen `%2D`; emoji and other non-ASCII stay as
+ * written (whole code points, so ZWJ sequences survive) unless invisible or
+ * able to disguise text. `asciiOnly` percent-encodes all non-ASCII too, for
+ * fields that must be a strict URI.
+ */
+export function encodeShortSegment(name: string, asciiOnly = false): string {
+  let out = "";
+  for (const ch of name) {
+    const code = ch.codePointAt(0)!;
+    if (ch === " ") out += "-";
+    else if (ch === "-") out += "%2D";
+    else if (code > 0x7f) out += asciiOnly || UNSAFE_NON_ASCII.test(ch) ? percent(ch) : ch;
+    else out += KEEP_ASCII.test(ch) ? ch : percent(ch);
+  }
+  return out;
+}
+
+/**
+ * Compact link for a vault-relative note path: `o://Notes/Domain-names` for
+ * `Notes/Domain names.md`. No vault (the app knows it), no `.md`.
+ */
+export function compactUrl(vaultPath: string, asciiOnly = false): string {
+  return `o://${vaultPath
+    .replace(/\.md$/i, "")
+    .split("/")
+    .map((seg) => encodeShortSegment(seg, asciiOnly))
+    .join("/")}`;
+}
+
+/** The first compact encoding we shipped, kept only to recognise links already in clients' Notes. */
+function legacyCompactUrl(vaultPath: string): string {
+  return `o://${vaultPath
+    .replace(/\.md$/i, "")
+    .split("/")
+    .map((seg) => encodeURIComponent(seg.replace(/ /g, "-")))
+    .join("/")}`;
+}
+
+/**
+ * The link to a note in the configured format. `asciiOnly` is for the iCalendar
+ * URL property, which must be a strict URI; free-text fields (Notes) keep the
+ * readable form.
+ */
+export function noteUrl(
+  vaultName: string,
+  vaultPath: string,
+  format: UrlFormat = "default",
+  asciiOnly = false,
+): string {
+  return format === "compact"
+    ? compactUrl(vaultPath, asciiOnly)
+    : obsidianUrl(vaultName, vaultPath);
+}
+
+/** Every form of the link to a note, so one in an older format is still recognised as ours. */
+export function allNoteUrls(vaultName: string, vaultPath: string): string[] {
+  return [
+    ...new Set([
+      obsidianUrl(vaultName, vaultPath),
+      compactUrl(vaultPath),
+      compactUrl(vaultPath, true),
+      legacyCompactUrl(vaultPath),
+    ]),
+  ];
 }
 
 export function obsidianUrl(vaultName: string, vaultPath: string): string {
@@ -190,12 +300,14 @@ export function renderEvent(
   row: EventRow,
   vaultName: string,
   statusIcon?: string,
+  urlFormat: UrlFormat = "default",
 ): string {
+  if (row.date_value === null) throw new Error("renderEvent: note has no date");
   const baseSummary = basenameNoExt(row.vault_path);
   // Visible space between icon and name; ZWSP marks the boundary so PUT can
   // strip the prefix back off without needing to know which icon was used.
   const summary = statusIcon ? `${statusIcon} ${SEP}${baseSummary}` : baseSummary;
-  const url = obsidianUrl(vaultName, row.vault_path);
+  const url = noteUrl(vaultName, row.vault_path, urlFormat, true);
   const dtstart = formatDtstart(row.date_value);
   const stableDtstamp = "19700101T000000Z"; // deterministic for ETag stability
 
@@ -289,10 +401,12 @@ export function parseEvent(body: string): ParsedEvent {
   let inEvent = false;
   let isTodo = false;
   let uid: string | null = null;
+  let rawUid = "";
   let summary: string | null = null;
   let dtstartValue: string | null = null;
   let dueValue: string | null = null;
   let status: string | null = null;
+  let description: string | null = null;
   let startStamp: string | null = null;
   let endStamp: string | null = null;
 
@@ -314,6 +428,7 @@ export function parseEvent(body: string): ParsedEvent {
         // Strip "@obsidian-caldav" suffix if present so we can look up by raw UID.
         const v = line.value.replace(/@obsidian-caldav$/, "");
         uid = v;
+        rawUid = line.value;
         break;
       }
       case "SUMMARY":
@@ -333,6 +448,9 @@ export function parseEvent(body: string): ParsedEvent {
       case "STATUS":
         status = line.value.trim().toUpperCase();
         break;
+      case "DESCRIPTION":
+        description = unescapeText(line.value);
+        break;
       case "DTEND": {
         const allDay = line.params["VALUE"] === "DATE";
         endStamp = allDay ? null : icsStamp(line.value);
@@ -350,7 +468,15 @@ export function parseEvent(body: string): ParsedEvent {
     if (mins > 0 && mins <= MAX_DURATION_MIN) durationMin = mins;
   }
 
-  return { uid: uid ?? "", summary, dateValue, durationMin, status: isTodo ? status : null };
+  return {
+    uid: uid ?? "",
+    rawUid,
+    summary,
+    dateValue,
+    durationMin,
+    status: isTodo ? status : null,
+    description,
+  };
 }
 
 /** Compose a multi-event VCALENDAR (used by some REPORT responses, optional). */

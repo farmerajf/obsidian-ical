@@ -8,8 +8,8 @@ export interface ScannedFile {
   vaultPath: string;
   /** Absolute filesystem path */
   absPath: string;
-  /** Raw value from the date frontmatter property, normalized to ISO-ish string */
-  dateValue: string;
+  /** Raw value from the date frontmatter property, normalized to ISO-ish string; null if the note has no date (only when includeUndated). */
+  dateValue: string | null;
   /** Optional status frontmatter value, normalized to a trimmed string. */
   statusValue: string | null;
   /** mtime in ms */
@@ -27,6 +27,8 @@ export interface ScannerOptions {
   property: string;
   /** Optional frontmatter key to read for the status icon. */
   statusProperty?: string;
+  /** Also return notes with no date (for the Reminders collection). */
+  includeUndated?: boolean;
   logger: Logger;
 }
 
@@ -120,7 +122,7 @@ export async function scanVault(opts: ScannerOptions): Promise<ScannedFile[]> {
       const parsed = matter(content);
       const data = parsed.data as Record<string, unknown>;
       const dateValue = normalizeDateValue(data[opts.property]);
-      if (!dateValue) continue;
+      if (!dateValue && !opts.includeUndated) continue;
       const statusValue = opts.statusProperty
         ? normalizeStatus(data[opts.statusProperty])
         : null;
