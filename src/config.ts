@@ -28,6 +28,20 @@ const CalendarSchema = z.object({
    */
   status_property: z.string().min(1).optional(),
   status_icons: z.record(z.string(), z.string().min(1)).optional(),
+  /**
+   * Also expose this calendar's notes as a to-do list (VTODO) for Apple
+   * Reminders, as a second collection `<id>-reminders`. Task state comes from
+   * `status_property`: the three values below map to NEEDS-ACTION /
+   * IN-PROCESS / COMPLETED, and ticking a reminder writes `completed` back.
+   */
+  reminders: z
+    .object({
+      name: z.string().min(1).optional(),
+      needs_action: z.string().min(1).default("Not started"),
+      in_process: z.string().min(1).default("In progress"),
+      completed: z.string().min(1).default("Complete"),
+    })
+    .optional(),
 });
 
 export type CalendarConfig = z.infer<typeof CalendarSchema>;
@@ -36,7 +50,7 @@ const ConfigSchema = z.object({
   calendars: z.array(CalendarSchema).min(1),
   server: z.object({
     host: z.string().default("0.0.0.0"),
-    port: z.number().int().positive().default(5232),
+    port: z.number().int().positive().default(3036),
     username: z.string().min(1),
     password: z.string().optional(),
     password_file: z.string().optional(),
@@ -55,6 +69,33 @@ export interface ResolvedCalendar extends CalendarConfig {
   resolvedVaultPath: string;
   /** Absolute path to the calendar's folder on disk. */
   resolvedFolderAbs: string;
+  /** "todo" for the virtual Reminders collection built from `reminders`; absent = event calendar. */
+  kind?: "event" | "todo";
+  /** For a todo collection: id of the event calendar whose notes it serves. */
+  sourceId?: string;
+}
+
+/** Id of the calendar whose DB rows / ctag back this collection. */
+export function sourceId(cal: ResolvedCalendar): string {
+  return cal.sourceId ?? cal.id;
+}
+
+/** Event calendars plus a virtual VTODO collection for each one with `reminders`. */
+export function expandCollections(calendars: ResolvedCalendar[]): ResolvedCalendar[] {
+  const out: ResolvedCalendar[] = [];
+  for (const c of calendars) {
+    out.push(c);
+    if (c.reminders) {
+      out.push({
+        ...c,
+        id: `${c.id}-reminders`,
+        name: c.reminders.name ?? c.name,
+        kind: "todo",
+        sourceId: c.id,
+      });
+    }
+  }
+  return out;
 }
 
 export type Config = Omit<z.infer<typeof ConfigSchema>, "calendars"> & {
@@ -110,6 +151,18 @@ function checkFolderDisjointness(calendars: ResolvedCalendar[]): void {
       throw new Error(`Duplicate calendar id "${c.id}"`);
     }
     seenIds.add(c.id);
+  }
+  for (const c of calendars) {
+    if (c.reminders && seenIds.has(`${c.id}-reminders`)) {
+      throw new Error(
+        `Calendar "${c.id}" has reminders enabled, but "${c.id}-reminders" is already a calendar id`,
+      );
+    }
+    if (c.reminders && !c.status_property) {
+      throw new Error(
+        `Calendar "${c.id}" enables reminders, which needs status_property to track completion`,
+      );
+    }
   }
 
   // Group by resolved vault path; check disjointness within each vault.

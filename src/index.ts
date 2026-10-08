@@ -63,6 +63,10 @@ async function main(): Promise<void> {
 
   const store = new Store(config.resolvedStateDir);
   store.ensureCalendars(config.calendars.map((c) => c.id));
+  // A new build can render events/to-dos differently without any note
+  // changing, and clients only re-sync a list when its ctag moves. Bump every
+  // ctag on startup so they re-check ETags (and only refetch what differs).
+  for (const c of config.calendars) store.bumpCtag(c.id);
 
   const writer = new VaultWriter({ store, logger });
 

@@ -65,6 +65,7 @@ precedence over each other in this order: env > inline > file.
 | `description` | no | Per-calendar description shown by some clients |
 | `status_property` | no | Frontmatter key whose value selects an icon to prepend to the event title |
 | `status_icons` | no | Map of status value → icon string (e.g. `{ "Complete": "◉" }`). Values can repeat |
+| `reminders` | no | Also serve the notes as an Apple Reminders list. `{}` enables it with defaults; see below. Requires `status_property` |
 
 If both `status_property` and `status_icons` are set, the server reads that
 frontmatter key from each note and, if its value (case-insensitively, after
@@ -73,6 +74,39 @@ event's SUMMARY. The icon is separated from the filename by a hidden U+200B
 marker, so renaming the event in Apple Calendar never pushes the icon into
 the underlying `.md` filename — even after you change which icon a status
 maps to.
+
+### Apple Reminders
+
+Add `"reminders": {}` to a calendar and the server exposes a second collection,
+`<id>-reminders`, holding the same notes as `VTODO` to-dos. Apple Calendar shows
+the event collection and Apple Reminders shows the to-do list, from the same
+CalDAV account.
+
+```json
+"reminders": {
+  "name": "Personal Tasks",
+  "needs_action": "Not started",
+  "in_process": "In progress",
+  "completed": "Complete"
+}
+```
+
+All fields are optional; the values above are the defaults. The three status
+values are matched (case-insensitively) against `status_property` to give each
+to-do its state, and are what get written back:
+
+| In Reminders | Written to the note |
+|---|---|
+| Tick a reminder | `status_property` = `completed` |
+| Untick it | `status_property` = `needs_action` |
+| Change its due date | the calendar's date `property` |
+| Rename it | the `.md` file is renamed |
+| Delete it | the date `property` is cleared (file kept) |
+
+Notes: the due date is the calendar's date property; a reminder with no due
+date can't exist (a note with no date isn't served). Creating a new reminder
+in the app is not supported (the server returns 404, same as events), and
+clearing a reminder's due date in the app is ignored.
 
 Calendar `id`s must be unique across the whole config. Within a single vault,
 calendar folders must be disjoint (no duplicates, no prefix overlap). Two
@@ -105,9 +139,12 @@ Then run it:
 
 ```bash
 npm start
-# or for development with auto-restart
-npm run dev
+# or run the compiled build once, without watching (run `npm run build` first)
+npm run start:built
 ```
+
+`npm start` runs from source and restarts automatically when any source file
+or `config.json` changes.
 
 ## Add the calendar in Apple Calendar
 
@@ -117,7 +154,7 @@ Account Type: Manual.
 - Server Address: `localhost` (or your Tailscale machine name, e.g.
   `mac.tailnet.ts.net`)
 - Server Path: `/`
-- Port: `5232`
+- Port: `3036`
 - Username/Password: as configured
 
 One calendar appears for each entry in your `calendars` config (named via the
@@ -156,7 +193,7 @@ Override with `state_dir` in your config if you want it elsewhere.
   in your vault are not updated. Use Obsidian's built-in rename inside Obsidian
   if link maintenance matters for that file.
 - **No recurring events** — one frontmatter date per file.
-- **No VTODO** — events only.
+- **VTODO only via `reminders`** — to-dos mirror the same dated notes; they can't be created from the app.
 - **Single user** — no multi-tenant support (one user can have any number of calendars).
 - **Disjoint folders within a vault** — within one vault, calendars must watch non-overlapping subtrees. Across vaults, anything goes.
 - **Floating local time** — timed events are stored as wall-clock local time

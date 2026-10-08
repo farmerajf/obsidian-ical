@@ -339,6 +339,65 @@ describe("CalDAV server (single calendar)", () => {
     expect(h.store.getEventByUid(ev.uid)?.date_value).toBe("2026-06-01");
   });
 
+  it("keeps a client-set length when the date later changes in Obsidian", async () => {
+    const ev = h.store.getAllLiveEvents("tasks").find((e) => e.vault_path === "meet.md")!;
+    const url = `/calendars/${USER}/tasks/${encodeURIComponent(ev.uid)}.ics`;
+    const put = await h.app.inject({
+      method: "PUT",
+      url,
+      headers: { authorization: AUTH, "content-type": "text/calendar" },
+      payload: [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        `UID:${ev.uid}@obsidian-caldav`,
+        "SUMMARY:meet",
+        "DTSTART:20260516T140000",
+        "DTEND:20260516T163000",
+        "END:VEVENT",
+        "END:VCALENDAR",
+      ].join("\r\n"),
+    });
+    expect(put.statusCode).toBe(204);
+    expect(h.store.getEventByUid(ev.uid)?.duration_min).toBe(150);
+
+    // Obsidian edits the date; the watcher's reconcile picks it up.
+    writeFileSync(join(h.vaults[0]!, "meet.md"), `---\ndue: 2026-05-20T09:00:00\n---\n`);
+    const scanned = await scanVault({
+      vaultRoot: h.vaults[0]!,
+      scanRoot: h.vaults[0]!,
+      property: "due",
+      logger,
+    });
+    reconcile(h.store, scanned, { vaultName: "TestVault", calendarId: "tasks" }, logger);
+
+    const get = await h.app.inject({ method: "GET", url, headers: { authorization: AUTH } });
+    expect(get.body).toContain("DTSTART:20260520T090000");
+    expect(get.body).toContain("DTEND:20260520T113000");
+  });
+
+  it("PUT with a default-length DTEND clears the stored duration", async () => {
+    const ev = h.store.getAllLiveEvents("tasks").find((e) => e.vault_path === "meet.md")!;
+    h.store.upsertEvent({ ...ev, duration_min: 150 });
+    const res = await h.app.inject({
+      method: "PUT",
+      url: `/calendars/${USER}/tasks/${encodeURIComponent(ev.uid)}.ics`,
+      headers: { authorization: AUTH, "content-type": "text/calendar" },
+      payload: [
+        "BEGIN:VCALENDAR",
+        "BEGIN:VEVENT",
+        `UID:${ev.uid}@obsidian-caldav`,
+        "SUMMARY:meet",
+        "DTSTART:20260516T140000",
+        "DTEND:20260516T150000",
+        "END:VEVENT",
+        "END:VCALENDAR",
+      ].join("\r\n"),
+    });
+    expect(res.statusCode).toBe(204);
+    expect(h.store.getEventByUid(ev.uid)?.duration_min).toBeNull();
+  });
+
   it("PUT with new SUMMARY renames the file", async () => {
     const ev = h.store.getAllLiveEvents("tasks").find((e) => e.vault_path === "ship.md")!;
     const newBody = [
@@ -955,5 +1014,236 @@ describe("CalDAV server (status icons)", () => {
     });
     expect(res.statusCode).toBe(204);
     expect(h.store.getEventByUid(ev.uid)?.vault_path).toBe("stale-icon-task.md");
+  });
+});
+
+async function setupWithReminders(): Promise<Harness> {
+  const vault = mkdtempSync(join(tmpdir(), "caldav-e2e-rem-"));
+  const stateDir = mkdtempSync(join(tmpdir(), "caldav-e2e-rem-state-"));
+  writeFileSync(join(vault, "open.md"), `---\ndue: 2026-05-15T09:00:00\nStatus: Not started\n---\n`);
+  writeFileSync(join(vault, "wip.md"), `---\ndue: 2026-05-16\nStatus: In progress\n---\n`);
+  writeFileSync(join(vault, "done.md"), `---\ndue: 2026-05-17\nStatus: Complete\n---\n`);
+
+  const calendars: ResolvedCalendar[] = [
+    {
+      id: "tasks",
+      name: "Tasks",
+      vault_path: vault,
+      vault_name: "Rem",
+      folder: "",
+      property: "due",
+      status_property: "Status",
+      status_icons: { "Not started": "◎", "In progress": "◎", Complete: "◉" },
+      reminders: {
+        needs_action: "Not started",
+        in_process: "In progress",
+        completed: "Complete",
+      },
+      resolvedVaultPath: vault,
+      resolvedFolderAbs: vault,
+    },
+  ];
+
+  const store = new Store(stateDir);
+  store.ensureCalendars(calendars.map((c) => c.id));
+  const writer = new VaultWriter({ store, logger });
+  const scanned = await scanVault({
+    vaultRoot: vault,
+    scanRoot: vault,
+    property: "due",
+    statusProperty: "Status",
+    logger,
+  });
+  reconcile(
+    store,
+    scanned,
+    { vaultName: "Rem", calendarId: "tasks", statusIcons: calendars[0]!.status_icons },
+    logger,
+  );
+  const app = await buildServer({
+    host: "127.0.0.1",
+    port: 0,
+    username: USER,
+    password: PASS,
+    store,
+    calendars,
+    writer,
+    logger,
+    basePath: "",
+  });
+  return { app, store, vaults: [vault], calendars };
+}
+
+describe("CalDAV server (Reminders / VTODO)", () => {
+  let h: Harness;
+  beforeEach(async () => {
+    h = await setupWithReminders();
+  });
+  afterEach(async () => {
+    await h.app.close();
+    h.store.db.close();
+  });
+
+  const todoUrl = (uid: string) => `/calendars/${USER}/tasks-reminders/${encodeURIComponent(uid)}.ics`;
+  const uidOf = (path: string) =>
+    h.store.getAllLiveEvents("tasks").find((e) => e.vault_path === path)!.uid;
+  const todoBody = (uid: string, lines: string[]) =>
+    [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "BEGIN:VTODO",
+      `UID:${uid}@obsidian-caldav`,
+      ...lines,
+      "END:VTODO",
+      "END:VCALENDAR",
+    ].join("\r\n");
+  const put = (uid: string, lines: string[]) =>
+    h.app.inject({
+      method: "PUT",
+      url: todoUrl(uid),
+      headers: { authorization: AUTH, "content-type": "text/calendar" },
+      payload: todoBody(uid, lines),
+    });
+
+  it("lists a VTODO collection next to the VEVENT one", async () => {
+    const res = await h.app.inject({
+      method: "PROPFIND",
+      url: `/calendars/${USER}/`,
+      headers: { authorization: AUTH, depth: "1", "content-type": "application/xml" },
+      payload: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:displayname/><c:supported-calendar-component-set/></d:prop></d:propfind>`,
+    });
+    expect(res.statusCode).toBe(207);
+    expect(res.body).toContain("/calendars/test/tasks/");
+    expect(res.body).toContain("/calendars/test/tasks-reminders/");
+    expect(res.body).toContain('<c:comp name="VEVENT"/>');
+    expect(res.body).toContain('<c:comp name="VTODO"/>');
+  });
+
+  it("serves notes as VTODOs with STATUS, DUE and no icon prefix", async () => {
+    const get = async (p: string) =>
+      (await h.app.inject({ method: "GET", url: todoUrl(uidOf(p)), headers: { authorization: AUTH } })).body;
+    const open = await get("open.md");
+    expect(open).toContain("BEGIN:VTODO");
+    expect(open).toContain("SUMMARY:open\r\n");
+    expect(open).toContain("DUE:20260515T090000");
+    expect(open).toContain("STATUS:NEEDS-ACTION");
+    expect(open).toContain("URL;VALUE=URI:obsidian://open?vault=Rem&file=open.md");
+    // Reminders only shows Notes for CalDAV lists, so the link is also in DESCRIPTION.
+    expect(open).toContain("DESCRIPTION:obsidian://open?vault=Rem&file=open.md");
+    expect(await get("wip.md")).toContain("STATUS:IN-PROCESS");
+    const done = await get("done.md");
+    expect(done).toContain("DUE;VALUE=DATE:20260517");
+    expect(done).toContain("STATUS:COMPLETED");
+    expect(done).toContain("PERCENT-COMPLETE:100");
+    expect(done).toMatch(/COMPLETED:\d{8}T\d{6}Z/);
+  });
+
+  it("serves a different ETag for the to-do than for the event", async () => {
+    const uid = uidOf("open.md");
+    const ev = await h.app.inject({
+      method: "GET",
+      url: `/calendars/${USER}/tasks/${encodeURIComponent(uid)}.ics`,
+      headers: { authorization: AUTH },
+    });
+    const td = await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } });
+    expect(ev.body).toContain("BEGIN:VEVENT");
+    expect(td.headers["etag"]).toBeDefined();
+    expect(td.headers["etag"]).not.toBe(ev.headers["etag"]);
+  });
+
+  it("does not serve a to-do under the event collection or vice versa", async () => {
+    const uid = uidOf("open.md");
+    const res = await h.app.inject({
+      method: "GET",
+      url: `/calendars/${USER}/other/${encodeURIComponent(uid)}.ics`,
+      headers: { authorization: AUTH },
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it("ticking a reminder writes the completed status back to the note", async () => {
+    const uid = uidOf("open.md");
+    const res = await put(uid, ["SUMMARY:open", "DUE:20260515T090000", "STATUS:COMPLETED"]);
+    expect(res.statusCode).toBe(204);
+    expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).toMatch(/Status:\s*Complete/);
+    const row = h.store.getEventByUid(uid)!;
+    expect(row.status_value).toBe("Complete");
+    expect(row.calendar_id).toBe("tasks"); // still owned by the event calendar
+    // The to-do now renders as completed and the PUT's ETag matches a refetch.
+    const get = await h.app.inject({ method: "GET", url: todoUrl(uid), headers: { authorization: AUTH } });
+    expect(get.body).toContain("STATUS:COMPLETED");
+    expect(res.headers["etag"]).toBe(get.headers["etag"]);
+    // …and the VEVENT in Calendar picks up the ◉ icon.
+    const ev = await h.app.inject({
+      method: "GET",
+      url: `/calendars/${USER}/tasks/${encodeURIComponent(uid)}.ics`,
+      headers: { authorization: AUTH },
+    });
+    expect(ev.body).toContain("◉");
+  });
+
+  it("un-ticking writes the needs-action status", async () => {
+    const uid = uidOf("done.md");
+    const res = await put(uid, ["SUMMARY:done", "DUE;VALUE=DATE:20260517", "STATUS:NEEDS-ACTION"]);
+    expect(res.statusCode).toBe(204);
+    expect(readFileSync(join(h.vaults[0]!, "done.md"), "utf8")).toMatch(/Status:\s*Not started/);
+  });
+
+  it("leaves the status alone when the PUT echoes the current state", async () => {
+    const uid = uidOf("wip.md");
+    const before = readFileSync(join(h.vaults[0]!, "wip.md"), "utf8");
+    const res = await put(uid, ["SUMMARY:wip", "DUE;VALUE=DATE:20260516", "STATUS:IN-PROCESS"]);
+    expect(res.statusCode).toBe(204);
+    expect(readFileSync(join(h.vaults[0]!, "wip.md"), "utf8")).toBe(before);
+  });
+
+  it("keeps In progress when Reminders echoes NEEDS-ACTION (it has no in-progress state)", async () => {
+    const uid = uidOf("wip.md");
+    const before = readFileSync(join(h.vaults[0]!, "wip.md"), "utf8");
+    const res = await put(uid, ["SUMMARY:wip renamed", "DUE;VALUE=DATE:20260516", "STATUS:NEEDS-ACTION"]);
+    expect(res.statusCode).toBe(204);
+    expect(h.store.getEventByUid(uid)!.status_value).toBe("In progress");
+    expect(readFileSync(join(h.vaults[0]!, "wip renamed.md"), "utf8")).toBe(before);
+  });
+
+  it("ticking an In progress reminder still completes it", async () => {
+    const uid = uidOf("wip.md");
+    await put(uid, ["SUMMARY:wip", "DUE;VALUE=DATE:20260516", "STATUS:COMPLETED"]);
+    expect(readFileSync(join(h.vaults[0]!, "wip.md"), "utf8")).toMatch(/Status:\s*Complete/);
+  });
+
+  it("changing the due date writes the date property and keeps the event's length", async () => {
+    const uid = uidOf("open.md");
+    h.store.upsertEvent({ ...h.store.getEventByUid(uid)!, duration_min: 90 });
+    const res = await put(uid, ["SUMMARY:open", "DUE:20260601T140000", "STATUS:NEEDS-ACTION"]);
+    expect(res.statusCode).toBe(204);
+    expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).toMatch(/due:\s*'?2026-06-01T14:00:00'?/);
+    expect(h.store.getEventByUid(uid)!.duration_min).toBe(90);
+  });
+
+  it("renaming a reminder renames the note", async () => {
+    const uid = uidOf("open.md");
+    const res = await put(uid, ["SUMMARY:renamed task", "DUE:20260515T090000", "STATUS:NEEDS-ACTION"]);
+    expect(res.statusCode).toBe(204);
+    expect(h.store.getEventByUid(uid)!.vault_path).toBe("renamed task.md");
+  });
+
+  it("deleting a reminder clears the date property", async () => {
+    const uid = uidOf("open.md");
+    const res = await h.app.inject({ method: "DELETE", url: todoUrl(uid), headers: { authorization: AUTH } });
+    expect(res.statusCode).toBe(204);
+    expect(readFileSync(join(h.vaults[0]!, "open.md"), "utf8")).not.toMatch(/due:/);
+  });
+
+  it("REPORT on the to-do collection returns VTODO calendar-data", async () => {
+    const res = await h.app.inject({
+      method: "REPORT",
+      url: `/calendars/${USER}/tasks-reminders/`,
+      headers: { authorization: AUTH, "content-type": "application/xml" },
+      payload: `<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter></c:calendar-query>`,
+    });
+    expect(res.statusCode).toBe(207);
+    expect(res.body.match(/BEGIN:VTODO/g)).toHaveLength(3);
+    expect(res.body).not.toContain("BEGIN:VEVENT");
   });
 });

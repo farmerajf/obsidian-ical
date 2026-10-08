@@ -9,6 +9,13 @@ export interface EventRow {
   date_value: string;
   /** Optional raw status value pulled from the configured status_property. */
   status_value: string | null;
+  /**
+   * Length of a timed event in minutes, as last set by the calendar client.
+   * NULL means "use the default" (1 hour). All-day events ignore it.
+   */
+  duration_min?: number | null;
+  /** "dev:ino" of the backing file, used to detect renames made outside us. */
+  file_id?: string | null;
   etag: string;
   tombstoned: 0 | 1;
   updated_at: number;
@@ -19,7 +26,7 @@ export interface PendingWrite {
   expected_mtime_ms: number;
 }
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 6;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -32,6 +39,8 @@ CREATE TABLE IF NOT EXISTS events (
   vault_path   TEXT NOT NULL,
   date_value   TEXT NOT NULL,
   status_value TEXT,
+  duration_min INTEGER,
+  file_id      TEXT,
   etag         TEXT NOT NULL,
   tombstoned   INTEGER NOT NULL DEFAULT 0,
   updated_at   INTEGER NOT NULL
@@ -108,6 +117,8 @@ export class Store {
     if (current < 2) this.upgradeToV2();
     if (current < 3) this.upgradeToV3();
     if (current < 4) this.upgradeToV4();
+    if (current < 5) this.upgradeToV5();
+    if (current < 6) this.upgradeToV6();
 
     // Make sure schema_version reflects the final version (covers the case
     // where we just created it during upgradeToV1).
@@ -202,6 +213,32 @@ export class Store {
     }
   }
 
+  /**
+   * v4 → v5: duration_min column, so a length the user sets in the calendar
+   * client survives date changes made in Obsidian. NULL = default length.
+   */
+  private upgradeToV5(): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(events)`)
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "duration_min")) {
+      this.db.exec(`ALTER TABLE events ADD COLUMN duration_min INTEGER`);
+    }
+  }
+
+  /**
+   * v5 → v6: file_id column ("dev:ino"). Filled in on the next scan; NULL
+   * until then, which just means rename detection falls back to heuristics.
+   */
+  private upgradeToV6(): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(events)`)
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "file_id")) {
+      this.db.exec(`ALTER TABLE events ADD COLUMN file_id TEXT`);
+    }
+  }
+
   /** Ensure a ctag row exists for each known calendar id. Idempotent. */
   ensureCalendars(calendarIds: string[]): void {
     const stmt = this.db.prepare(
@@ -253,18 +290,24 @@ export class Store {
   upsertEvent(row: Omit<EventRow, "tombstoned" | "updated_at">): void {
     this.db
       .prepare(
-        `INSERT INTO events (uid, calendar_id, vault_path, date_value, status_value, etag, tombstoned, updated_at)
-         VALUES (@uid, @calendar_id, @vault_path, @date_value, @status_value, @etag, 0, @updated_at)
+        `INSERT INTO events (uid, calendar_id, vault_path, date_value, status_value, duration_min, file_id, etag, tombstoned, updated_at)
+         VALUES (@uid, @calendar_id, @vault_path, @date_value, @status_value, @duration_min, @file_id, @etag, 0, @updated_at)
          ON CONFLICT(uid) DO UPDATE SET
            calendar_id  = excluded.calendar_id,
            vault_path   = excluded.vault_path,
            date_value   = excluded.date_value,
            status_value = excluded.status_value,
+           duration_min = excluded.duration_min,
+           file_id      = COALESCE(excluded.file_id, events.file_id),
            etag         = excluded.etag,
            tombstoned   = 0,
            updated_at   = excluded.updated_at`,
       )
-      .run({ ...row, updated_at: Date.now() });
+      .run({ ...row, duration_min: row.duration_min ?? null, file_id: row.file_id ?? null, updated_at: Date.now() });
+  }
+
+  setFileId(uid: string, fileId: string): void {
+    this.db.prepare("UPDATE events SET file_id = ? WHERE uid = ?").run(fileId, uid);
   }
 
   renamePath(uid: string, newPath: string): void {

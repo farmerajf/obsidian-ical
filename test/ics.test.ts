@@ -14,6 +14,38 @@ function row(over: Partial<EventRow> = {}): EventRow {
   };
 }
 
+describe("event duration", () => {
+  it("renders a stored duration as DTEND", () => {
+    const ics = renderEvent(
+      row({ date_value: "2026-05-16T14:30:00", duration_min: 135 }),
+      "Personal",
+    );
+    expect(ics).toContain("DTEND:20260516T164500");
+  });
+
+  it("parses DTEND − DTSTART into minutes for timed events", () => {
+    const body = [
+      "BEGIN:VEVENT",
+      "UID:x@obsidian-caldav",
+      "DTSTART:20260516T143000",
+      "DTEND:20260516T164500",
+      "END:VEVENT",
+    ].join("\r\n");
+    expect(parseEvent(body).durationMin).toBe(135);
+  });
+
+  it("returns null duration for all-day events and missing DTEND", () => {
+    expect(
+      parseEvent(
+        "BEGIN:VEVENT\r\nUID:x\r\nDTSTART;VALUE=DATE:20260516\r\nDTEND;VALUE=DATE:20260518\r\nEND:VEVENT",
+      ).durationMin,
+    ).toBeNull();
+    expect(
+      parseEvent("BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20260516T143000\r\nEND:VEVENT").durationMin,
+    ).toBeNull();
+  });
+});
+
 describe("renderEvent", () => {
   it("renders an all-day VEVENT with DTEND = next day", () => {
     const ics = renderEvent(row(), "Personal");

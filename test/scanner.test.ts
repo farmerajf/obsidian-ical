@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeDateValue, isAllDay, scanVault } from "../src/vault/scanner.js";
@@ -109,5 +109,19 @@ describe("scanVault", () => {
     });
     expect(files).toHaveLength(1);
     expect(files[0]!.dateValue).toBe("2026-06-01");
+  });
+});
+
+describe("scanVault file identity", () => {
+  it("reports the same fileId before and after an in-place rename", async () => {
+    const root = mkdtempSync(join(tmpdir(), "caldav-vault-"));
+    writeFileSync(join(root, "old.md"), `---\ndue: 2026-06-01\n---\n`);
+    const scan = () => scanVault({ vaultRoot: root, scanRoot: root, property: "due", logger });
+    const before = (await scan())[0]!;
+    renameSync(join(root, "old.md"), join(root, "new.md"));
+    const after = (await scan())[0]!;
+    expect(after.vaultPath).toBe("new.md");
+    expect(before.fileId).toBeTruthy();
+    expect(after.fileId).toBe(before.fileId);
   });
 });

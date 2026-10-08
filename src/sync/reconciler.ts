@@ -1,7 +1,7 @@
 import { v7 as uuidv7 } from "uuid";
 import type { Store, EventRow } from "../db.js";
 import type { ScannedFile } from "../vault/scanner.js";
-import { renderEvent } from "../caldav/ics.js";
+import { bodyEtag, renderEvent } from "../caldav/ics.js";
 import type { Logger } from "../logger.js";
 import { resolveStatusIcon } from "../status.js";
 
@@ -57,6 +57,7 @@ export function reconcile(
         file.dateValue,
         opts.vaultName,
         icon,
+        prev.duration_min,
       );
       if (prev.etag !== newEtag || prev.status_value !== file.statusValue) {
         const next: EventRow = {
@@ -65,12 +66,18 @@ export function reconcile(
           vault_path: file.vaultPath,
           date_value: file.dateValue,
           status_value: file.statusValue,
+          duration_min: prev.duration_min ?? null,
+          file_id: file.fileId ?? prev.file_id ?? null,
           etag: newEtag,
           tombstoned: 0,
           updated_at: Date.now(),
         };
         store.upsertEvent(next);
         actions.push({ type: "update", row: next, previous: prev });
+      }
+      else if (file.fileId && prev.file_id !== file.fileId) {
+        // Unchanged event, but remember the file's identity for rename tracking.
+        store.setFileId(prev.uid, file.fileId);
       }
       // unchanged → no action
     } else {
@@ -80,7 +87,11 @@ export function reconcile(
       // so we treat unmatched-path as insert and let the deletes pass detect
       // renames by UID-less reasoning. (Renames that change *only* the path
       // appear here as insert+delete pairs; we collapse them next.)
-      const uid = uuidv7();
+      // A tombstoned row may still hold this path (note was cleared/deleted,
+      // then got a date again). Revive it under the same UID — a fresh UID
+      // would violate UNIQUE(calendar_id, vault_path).
+      const tombstoned = store.getEventByPath(opts.calendarId, file.vaultPath);
+      const uid = tombstoned ? tombstoned.uid : uuidv7();
       const etag = computeEtag(
         uid,
         file.vaultPath,
@@ -94,6 +105,7 @@ export function reconcile(
         vault_path: file.vaultPath,
         date_value: file.dateValue,
         status_value: file.statusValue,
+        file_id: file.fileId ?? null,
         etag,
         tombstoned: 0,
         updated_at: Date.now(),
@@ -111,33 +123,66 @@ export function reconcile(
     }
   }
 
-  // --- collapse insert+delete with matching dateValue into rename ---
-  // This is best-effort: if a file is renamed AND has its date changed in
-  // the same scan tick, we treat them as separate events (insert new + delete
-  // old). A new UID appears in Apple Calendar — acceptable trade-off.
-  const remainingDeletes: EventRow[] = [];
-  for (const del of deletedRows) {
-    const matchIdx = actions.findIndex(
-      (a) =>
-        a.type === "insert" &&
-        a.row.date_value === del.date_value &&
-        // file basename match makes the heuristic less wrong
-        basename(a.row.vault_path) === basename(del.vault_path),
-    );
-    if (matchIdx >= 0) {
-      const ins = actions[matchIdx]!;
-      if (ins.type !== "insert") continue;
-      const renamed: EventRow = {
+  // --- collapse insert+delete pairs into renames ---
+  // A rename shows up as a vanished path plus a new path. Pair them, most
+  // reliable signal first, so the event keeps its UID (and the client keeps
+  // the length/state it has for it):
+  //   1. same file identity (dev:ino) — in-place rename or move
+  //   2. same date and same basename — move between folders, no inode info
+  //   3. the only unmatched delete and insert sharing a date — a rename
+  //      whose inode changed (e.g. synced from another device)
+  const applyRename = (del: EventRow, idx: number): void => {
+    const ins = actions[idx]!;
+    if (ins.type !== "insert") return;
+    const file = byPath.get(ins.row.vault_path)!;
+    const icon = resolveStatusIcon(file.statusValue, opts.statusIcons);
+    actions[idx] = {
+      type: "rename",
+      previousPath: del.vault_path,
+      row: {
         ...del,
         vault_path: ins.row.vault_path,
+        date_value: ins.row.date_value,
         status_value: ins.row.status_value,
+        file_id: ins.row.file_id ?? del.file_id ?? null,
+        etag: computeEtag(
+          del.uid,
+          ins.row.vault_path,
+          ins.row.date_value,
+          opts.vaultName,
+          icon,
+          del.duration_min,
+        ),
         updated_at: Date.now(),
-      };
-      actions[matchIdx] = {
-        type: "rename",
-        row: renamed,
-        previousPath: del.vault_path,
-      };
+      },
+    };
+  };
+
+  let pendingDeletes = deletedRows;
+  const matchers: Array<(del: EventRow, ins: EventRow) => boolean> = [
+    (del, ins) => !!del.file_id && del.file_id === ins.file_id,
+    (del, ins) =>
+      ins.date_value === del.date_value &&
+      basename(ins.vault_path) === basename(del.vault_path),
+  ];
+  for (const matches of matchers) {
+    const left: EventRow[] = [];
+    for (const del of pendingDeletes) {
+      const idx = actions.findIndex((a) => a.type === "insert" && matches(del, a.row));
+      if (idx >= 0) applyRename(del, idx);
+      else left.push(del);
+    }
+    pendingDeletes = left;
+  }
+
+  const remainingDeletes: EventRow[] = [];
+  for (const del of pendingDeletes) {
+    const sameDelete = pendingDeletes.filter((d) => d.date_value === del.date_value);
+    const candidates = actions
+      .map((a, i) => ({ a, i }))
+      .filter(({ a }) => a.type === "insert" && a.row.date_value === del.date_value);
+    if (sameDelete.length === 1 && candidates.length === 1) {
+      applyRename(del, candidates[0]!.i);
     } else {
       remainingDeletes.push(del);
     }
@@ -156,6 +201,8 @@ export function reconcile(
           vault_path: a.row.vault_path,
           date_value: a.row.date_value,
           status_value: a.row.status_value,
+          duration_min: a.row.duration_min ?? null,
+          file_id: a.row.file_id ?? null,
           etag: a.row.etag,
         });
         logger.info(
@@ -177,7 +224,21 @@ export function reconcile(
         );
         break;
       case "rename":
-        store.renamePath(a.row.uid, a.row.vault_path);
+        {
+          // A tombstoned row may still hold the destination path.
+          const clash = store.getEventByPath(opts.calendarId, a.row.vault_path);
+          if (clash && clash.uid !== a.row.uid) store.hardDelete(clash.uid);
+        }
+        store.upsertEvent({
+          uid: a.row.uid,
+          calendar_id: opts.calendarId,
+          vault_path: a.row.vault_path,
+          date_value: a.row.date_value,
+          status_value: a.row.status_value,
+          duration_min: a.row.duration_min ?? null,
+          file_id: a.row.file_id ?? null,
+          etag: a.row.etag,
+        });
         logger.info(
           {
             uid: a.row.uid,
@@ -218,6 +279,7 @@ export function computeEtag(
   dateValue: string,
   vaultName: string,
   statusIcon?: string,
+  durationMin?: number | null,
 ): string {
   // Render the event and hash the canonical body. Any field change → new ETag.
   const ics = renderEvent({
@@ -226,17 +288,10 @@ export function computeEtag(
     vault_path: vaultPath,
     date_value: dateValue,
     status_value: null,
+    duration_min: durationMin ?? null,
     etag: "",
     tombstoned: 0,
     updated_at: 0,
   }, vaultName, statusIcon);
-  return `"${djb2(ics).toString(36)}"`;
-}
-
-function djb2(s: string): number {
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) {
-    h = ((h << 5) + h + s.charCodeAt(i)) | 0;
-  }
-  return h >>> 0;
+  return bodyEtag(ics);
 }

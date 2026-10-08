@@ -1,6 +1,6 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { Store } from "../db.js";
-import type { ResolvedCalendar } from "../config.js";
+import { sourceId, type ResolvedCalendar } from "../config.js";
 import {
   buildMultistatus,
   collectRequestedProps,
@@ -9,12 +9,28 @@ import {
   parseDavXml,
   type PropResponse,
 } from "./xml.js";
-import { renderEvent } from "./ics.js";
+import { bodyEtag, renderEvent, renderTodo } from "./ics.js";
 import { resolveStatusIcon } from "../status.js";
 import type { EventRow } from "../db.js";
 
+function componentOf(cal: ResolvedCalendar): "VEVENT" | "VTODO" {
+  return cal.kind === "todo" ? "VTODO" : "VEVENT";
+}
+
 function iconFor(ev: EventRow, cal: ResolvedCalendar): string | undefined {
   return resolveStatusIcon(ev.status_value, cal.status_icons);
+}
+
+/** Body and ETag for one note as served by this collection (VEVENT or VTODO). */
+export function resourceFor(
+  ev: EventRow,
+  cal: ResolvedCalendar,
+): { etag: string; body: string } {
+  if (cal.kind === "todo" && cal.reminders) {
+    const body = renderTodo(ev, cal.vault_name, cal.reminders);
+    return { etag: bodyEtag(body), body };
+  }
+  return { etag: ev.etag, body: renderEvent(ev, cal.vault_name, iconFor(ev, cal)) };
 }
 
 export interface HandlerContext {
@@ -124,6 +140,9 @@ function rootProps(ctx: HandlerContext, requested: string[]): Record<string, str
       case "principal-URL":
         out[name] = `<d:href>${principalPath(ctx)}</d:href>`;
         break;
+      case "calendar-home-set":
+        out[name] = `<d:href>${calendarHomePath(ctx)}</d:href>`;
+        break;
       case "resourcetype":
         out[name] = `<d:collection/>`;
         break;
@@ -192,7 +211,7 @@ function calendarProps(
   cal: ResolvedCalendar,
   requested: string[],
 ): Record<string, string | undefined> {
-  const ctag = ctx.store.getCtag(cal.id);
+  const ctag = ctx.store.getCtag(sourceId(cal));
   // Stored override (set by client via PROPPATCH) > config value > default.
   const stored = (name: string): string | undefined =>
     ctx.store.getCalendarProp(cal.id, name);
@@ -213,7 +232,7 @@ function calendarProps(
         );
         break;
       case "supported-calendar-component-set":
-        out[name] = `<c:comp name="VEVENT"/>`;
+        out[name] = `<c:comp name="${cal.kind === "todo" ? "VTODO" : "VEVENT"}"/>`;
         break;
       case "getctag":
         out[name] = escapeXml(ctag);
@@ -254,6 +273,7 @@ function eventProps(
   body: string,
   requested: string[],
   includeData: boolean,
+  component: "VEVENT" | "VTODO" = "VEVENT",
 ): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
   for (const name of requested) {
@@ -262,7 +282,7 @@ function eventProps(
         out[name] = escapeXml(etag);
         break;
       case "getcontenttype":
-        out[name] = `text/calendar; charset=utf-8; component=VEVENT`;
+        out[name] = `text/calendar; charset=utf-8; component=${component}`;
         break;
       case "calendar-data":
         out[name] = includeData ? escapeXml(body) : "";
@@ -304,7 +324,7 @@ export async function handlePropfind(
 
   switch (route.kind) {
     case "root": {
-      responses.push({ href: "/", props: rootProps(ctx, requested) });
+      responses.push({ href: `${ctx.basePath}/`, props: rootProps(ctx, requested) });
       break;
     }
     case "principal": {
@@ -332,11 +352,11 @@ export async function handlePropfind(
         props: calendarProps(ctx, cal, requested),
       });
       if (depth !== "0") {
-        for (const ev of ctx.store.getAllLiveEvents(cal.id)) {
-          const renderedBody = renderEvent(ev, cal.vault_name, iconFor(ev, cal));
+        for (const ev of ctx.store.getAllLiveEvents(sourceId(cal))) {
+          const res = resourceFor(ev, cal);
           responses.push({
             href: eventPath(ctx, cal.id, ev.uid),
-            props: eventProps(ev.etag, renderedBody, requested, false),
+            props: eventProps(res.etag, res.body, requested, false, componentOf(cal)),
           });
         }
       }
@@ -344,15 +364,15 @@ export async function handlePropfind(
     }
     case "event": {
       const ev = ctx.store.getEventByUid(route.uid);
-      if (!ev || ev.tombstoned || ev.calendar_id !== route.calendarId) {
+      const cal = ctx.calendarsById.get(route.calendarId)!;
+      if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal)) {
         reply.code(404).send();
         return;
       }
-      const cal = ctx.calendarsById.get(route.calendarId)!;
-      const renderedBody = renderEvent(ev, cal.vault_name, iconFor(ev, cal));
+      const res = resourceFor(ev, cal);
       responses.push({
         href: eventPath(ctx, route.calendarId, ev.uid),
-        props: eventProps(ev.etag, renderedBody, requested, false),
+        props: eventProps(res.etag, res.body, requested, false, componentOf(cal)),
       });
       break;
     }
@@ -415,19 +435,19 @@ export async function handleReport(
       if (hrefCalId !== cal.id) continue;
       const uid = decodeURIComponent(m[2]!);
       const ev = ctx.store.getEventByUid(uid);
-      if (!ev || ev.tombstoned || ev.calendar_id !== cal.id) continue;
-      const renderedBody = renderEvent(ev, cal.vault_name, iconFor(ev, cal));
+      if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal)) continue;
+      const res = resourceFor(ev, cal);
       responses.push({
         href,
-        props: eventProps(ev.etag, renderedBody, requested, true),
+        props: eventProps(res.etag, res.body, requested, true, componentOf(cal)),
       });
     }
   } else {
-    for (const ev of ctx.store.getAllLiveEvents(cal.id)) {
-      const renderedBody = renderEvent(ev, cal.vault_name, iconFor(ev, cal));
+    for (const ev of ctx.store.getAllLiveEvents(sourceId(cal))) {
+      const res = resourceFor(ev, cal);
       responses.push({
         href: eventPath(ctx, cal.id, ev.uid),
-        props: eventProps(ev.etag, renderedBody, requested, true),
+        props: eventProps(res.etag, res.body, requested, true, componentOf(cal)),
       });
     }
   }
@@ -450,14 +470,14 @@ export async function handleGet(
     return;
   }
   const ev = ctx.store.getEventByUid(route.uid);
-  if (!ev || ev.tombstoned || ev.calendar_id !== route.calendarId) {
+  const cal = ctx.calendarsById.get(route.calendarId)!;
+  if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal)) {
     reply.code(404).send();
     return;
   }
-  const cal = ctx.calendarsById.get(route.calendarId)!;
-  const body = renderEvent(ev, cal.vault_name, iconFor(ev, cal));
+  const { etag, body } = resourceFor(ev, cal);
   reply
-    .header("ETag", ev.etag)
+    .header("ETag", etag)
     .header("Content-Type", "text/calendar; charset=utf-8")
     .code(200)
     .send(body);

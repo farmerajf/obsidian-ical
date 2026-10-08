@@ -16,8 +16,14 @@ function makeStore(): Store {
   return store;
 }
 
-function file(p: string, date: string, statusValue: string | null = null): ScannedFile {
+function file(
+  p: string,
+  date: string,
+  statusValue: string | null = null,
+  fileId?: string,
+): ScannedFile {
   return {
+    fileId,
     vaultPath: p,
     absPath: `/abs/${p}`,
     dateValue: date,
@@ -89,6 +95,93 @@ describe("reconcile", () => {
     expect(r.actions[0]!.type).toBe("rename");
     expect(store.getEventByUid(uid)?.vault_path).toBe("Archive/a.md");
     expect(store.getEventByPath(CAL, "Tasks/a.md")).toBeUndefined();
+  });
+
+  it("revives a tombstoned event when its file regains a date", () => {
+    const opts = { vaultName: "V", calendarId: CAL };
+    reconcile(store, [file("Tasks/a.md", "2026-05-01")], opts, logger);
+    const uid = store.getAllLiveEvents(CAL)[0]!.uid;
+    reconcile(store, [], opts, logger);
+    expect(store.getAllLiveEvents(CAL)).toHaveLength(0);
+
+    const r = reconcile(store, [file("Tasks/a.md", "2026-06-01")], opts, logger);
+    expect(r.actions.map((a) => a.type)).toEqual(["insert"]);
+    const live = store.getAllLiveEvents(CAL);
+    expect(live).toHaveLength(1);
+    expect(live[0]!.uid).toBe(uid);
+    expect(live[0]!.date_value).toBe("2026-06-01");
+  });
+
+  describe("rename tracking", () => {
+    const opts = { vaultName: "V", calendarId: CAL };
+
+    it("keeps the UID and duration when a file is renamed in place (same inode)", () => {
+      reconcile(store, [file("Tasks/old name.md", "2026-05-01T09:00:00", null, "1:42")], opts, logger);
+      const before = store.getAllLiveEvents(CAL)[0]!;
+      store.upsertEvent({ ...before, duration_min: 150 });
+
+      const r = reconcile(store, [file("Tasks/new name.md", "2026-05-01T09:00:00", null, "1:42")], opts, logger);
+      expect(r.actions.map((a) => a.type)).toEqual(["rename"]);
+      const live = store.getAllLiveEvents(CAL);
+      expect(live).toHaveLength(1);
+      expect(live[0]!.uid).toBe(before.uid);
+      expect(live[0]!.vault_path).toBe("Tasks/new name.md");
+      expect(live[0]!.duration_min).toBe(150);
+      expect(live[0]!.etag).not.toBe(before.etag);
+    });
+
+    it("tracks a rename even when the date changes in the same scan", () => {
+      reconcile(store, [file("Tasks/a.md", "2026-05-01", null, "1:7")], opts, logger);
+      const uid = store.getAllLiveEvents(CAL)[0]!.uid;
+      reconcile(store, [file("Tasks/b.md", "2026-05-09", null, "1:7")], opts, logger);
+      const live = store.getAllLiveEvents(CAL);
+      expect(live.map((e) => e.uid)).toEqual([uid]);
+      expect(live[0]!.date_value).toBe("2026-05-09");
+    });
+
+    it("renames onto a path still held by a tombstoned row", () => {
+      reconcile(store, [file("Tasks/a.md", "2026-05-01", null, "1:1")], opts, logger);
+      reconcile(store, [], opts, logger); // a.md tombstoned
+      reconcile(store, [file("Tasks/b.md", "2026-05-02", null, "1:2")], opts, logger);
+      const uid = store.getAllLiveEvents(CAL)[0]!.uid;
+      // b.md renamed back to the tombstoned path
+      reconcile(store, [file("Tasks/a.md", "2026-05-02", null, "1:2")], opts, logger);
+      const live = store.getAllLiveEvents(CAL);
+      expect(live.map((e) => e.uid)).toEqual([uid]);
+      expect(live[0]!.vault_path).toBe("Tasks/a.md");
+    });
+
+    it("falls back to a unique same-date pair when the inode changed", () => {
+      reconcile(store, [file("Tasks/a.md", "2026-05-01T10:00:00", null, "1:1")], opts, logger);
+      const uid = store.getAllLiveEvents(CAL)[0]!.uid;
+      reconcile(store, [file("Tasks/renamed.md", "2026-05-01T10:00:00", null, "1:99")], opts, logger);
+      expect(store.getAllLiveEvents(CAL).map((e) => e.uid)).toEqual([uid]);
+    });
+
+    it("does not guess when several deletes/inserts share a date and inodes differ", () => {
+      reconcile(
+        store,
+        [file("Tasks/a.md", "2026-05-01", null, "1:1"), file("Tasks/b.md", "2026-05-01", null, "1:2")],
+        opts,
+        logger,
+      );
+      const oldUids = store.getAllLiveEvents(CAL).map((e) => e.uid);
+      reconcile(
+        store,
+        [file("Tasks/c.md", "2026-05-01", null, "1:8"), file("Tasks/d.md", "2026-05-01", null, "1:9")],
+        opts,
+        logger,
+      );
+      const live = store.getAllLiveEvents(CAL).map((e) => e.uid);
+      expect(live).toHaveLength(2);
+      for (const u of oldUids) expect(live).not.toContain(u);
+    });
+
+    it("records the inode on an existing event that had none", () => {
+      reconcile(store, [file("Tasks/a.md", "2026-05-01")], opts, logger);
+      reconcile(store, [file("Tasks/a.md", "2026-05-01", null, "1:5")], opts, logger);
+      expect(store.getAllLiveEvents(CAL)[0]!.file_id).toBe("1:5");
+    });
   });
 
   it("tombstones removed files", () => {

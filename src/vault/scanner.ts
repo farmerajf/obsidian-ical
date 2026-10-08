@@ -14,6 +14,11 @@ export interface ScannedFile {
   statusValue: string | null;
   /** mtime in ms */
   mtimeMs: number;
+  /**
+   * Filesystem identity ("dev:ino"). Survives an in-place rename or move, so
+   * the reconciler can tell a rename from a delete + create.
+   */
+  fileId?: string;
 }
 
 export interface ScannerOptions {
@@ -126,6 +131,7 @@ export async function scanVault(opts: ScannerOptions): Promise<ScannedFile[]> {
         dateValue,
         statusValue,
         mtimeMs: st.mtimeMs,
+        fileId: `${st.dev}:${st.ino}`,
       });
     } catch (err) {
       opts.logger.warn({ absPath, err }, "skipping file (parse error)");

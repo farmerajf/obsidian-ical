@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import type { Store } from "../db.js";
 import type { Logger } from "../logger.js";
-import type { ResolvedCalendar } from "../config.js";
+import { expandCollections, type ResolvedCalendar } from "../config.js";
 import {
   handleGet,
   handleOptions,
@@ -66,11 +66,12 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
     done(null, body);
   });
 
-  const calendarsById = new Map(opts.calendars.map((c) => [c.id, c]));
+  const collections = expandCollections(opts.calendars);
+  const calendarsById = new Map(collections.map((c) => [c.id, c]));
   const ctx: HandlerContext = {
     store: opts.store,
     username: opts.username,
-    calendars: opts.calendars,
+    calendars: collections,
     calendarsById,
     basePath: opts.basePath,
   };

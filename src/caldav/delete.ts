@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { resolveRoute, type HandlerContext } from "./handlers.js";
 import type { VaultWriter } from "../vault/writer.js";
 import type { Logger } from "../logger.js";
+import { sourceId } from "../config.js";
 
 export async function handleDelete(
   req: FastifyRequest,
@@ -17,7 +18,7 @@ export async function handleDelete(
   }
   const cal = ctx.calendarsById.get(route.calendarId)!;
   const ev = ctx.store.getEventByUid(route.uid);
-  if (!ev || ev.tombstoned || ev.calendar_id !== cal.id) {
+  if (!ev || ev.tombstoned || ev.calendar_id !== sourceId(cal)) {
     reply.code(404).send();
     return;
   }
@@ -39,7 +40,7 @@ export async function handleDelete(
   }
 
   ctx.store.tombstone(ev.uid);
-  ctx.store.bumpCtag(cal.id);
+  ctx.store.bumpCtag(sourceId(cal));
   logger.info(
     { uid: ev.uid, calendarId: cal.id, vaultPath: ev.vault_path },
     "event deleted (date property cleared)",
